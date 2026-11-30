@@ -308,7 +308,11 @@ async fn a02_aborting_an_evaluation_stops_its_unshared_running_build() {
         a1,
         failure(BuildFailureKind::Aborted)
             .error("aborted by server")
-            .elapsed_ms(7),
+            .elapsed_ms(7)
+            .metrics(BuildMetrics {
+                cpu_time_ms: Some(123),
+                ..Default::default()
+            }),
     )
     .await;
     let rows: Vec<_> = case
@@ -333,6 +337,13 @@ async fn a02_aborting_an_evaluation_stops_its_unshared_running_build() {
         "after 3: no new attempt of B"
     );
     assert_eq!(case.active(&b).await, None, "after 3: active(build:B)");
+    let attempt = case.attempts(B).await.remove(0);
+    assert_eq!(attempt.outcome, AttemptOutcome::Aborted);
+    assert_eq!(
+        attempt.resource_usage.unwrap()["cpu_time_ms"].as_u64(),
+        Some(123)
+    );
+    assert!(case.derivation_metrics(B).await.is_empty());
     assert!(!case.pending(&b).await, "after 3: pending(build:B)");
     case.check("step 3").await;
 

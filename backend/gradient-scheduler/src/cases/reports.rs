@@ -206,6 +206,8 @@ async fn r04_each_build_output_writes_a_metric_row() {
     let outputs = vec![build_output(A, A_OUT)];
     case.report_build_output(W1, &a, outputs.clone(), false, Some(metrics.clone()))
         .await;
+    let usage = case.attempts(A).await.remove(0).resource_usage.unwrap();
+    assert_eq!(usage["cpu_time_ms"].as_u64(), Some(2000));
     let pname = case.db.derivation(A).await.history_name().to_owned();
     let rows: Vec<_> = case
         .derivation_metrics(A)
@@ -236,8 +238,14 @@ async fn r04_each_build_output_writes_a_metric_row() {
     );
     case.check("step 2").await;
 
-    case.report_build_output(W1, &a, outputs, false, Some(metrics))
+    let repeated_metrics = BuildMetrics {
+        cpu_time_ms: Some(9000),
+        ..metrics
+    };
+    case.report_build_output(W1, &a, outputs, false, Some(repeated_metrics))
         .await;
+    let usage = case.attempts(A).await.remove(0).resource_usage.unwrap();
+    assert_eq!(usage["cpu_time_ms"].as_u64(), Some(2000));
     assert_eq!(
         case.derivation_metrics(A).await.len(),
         2,
@@ -245,6 +253,32 @@ async fn r04_each_build_output_writes_a_metric_row() {
     );
     case.check("step 3").await;
 
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn substituted_output_keeps_attempt_usage_without_a_predictor_sample() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all(), &[]).await;
+    let a = case.key(A).await;
+    claim(&case, &[W1], W1).await;
+    case.report_building(W1, &a).await;
+    case.report_build_output(
+        W1,
+        &a,
+        vec![build_output(A, A_OUT)],
+        true,
+        Some(BuildMetrics {
+            disk_write_bytes: Some(0),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let usage = case.attempts(A).await.remove(0).resource_usage.unwrap();
+    assert_eq!(usage["disk_write_bytes"].as_u64(), Some(0));
+    assert!(usage["cpu_time_ms"].is_null());
+    assert!(case.derivation_metrics(A).await.is_empty());
+    case.check("substituted output").await;
     case.finish().await;
 }
 
@@ -636,6 +670,7 @@ async fn r10_a_timeout_failure_is_failed_timeout_and_fails_the_dependent() {
 
     let timeout = failure(BuildFailureKind::Timeout).elapsed_ms(14_400_000);
     case.fail(W1, &b, a1, timeout).await;
+    assert!(case.attempts(B).await.remove(0).resource_usage.is_none());
     assert_eq!(
         case.sb(B).await.status,
         BuildStatus::FailedTimeout,

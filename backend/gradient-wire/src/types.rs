@@ -498,7 +498,7 @@ pub struct BuildOutput {
     pub products: Vec<BuildProduct>,
 }
 
-#[derive(Proto, Debug, Clone, PartialEq, Default)]
+#[derive(Proto, SerdeSerialize, SerdeDeserialize, Debug, Clone, PartialEq, Default)]
 pub struct BuildMetrics {
     pub peak_ram_mb: Option<u64>,
     pub cpu_time_ms: Option<u64>,

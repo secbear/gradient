@@ -18,7 +18,7 @@ use gradient_entity::{cluster_job, cluster_member, eval_split};
 use gradient_fixtures::shape::shape;
 use gradient_pool::session_port::SessionSignal;
 use gradient_wire::types::{
-    BuildFailureKind, ClusterPeer, JobKind, SPLIT_COMPANION_ROLE, SPLIT_PRIMARY_ROLE,
+    BuildFailureKind, BuildMetrics, ClusterPeer, JobKind, SPLIT_COMPANION_ROLE, SPLIT_PRIMARY_ROLE,
 };
 
 use super::{
@@ -668,7 +668,12 @@ async fn k14_a_transient_member_failure_with_budget_left_requeues_the_cluster() 
         W2,
         &build,
         started.build.assignment_id,
-        failure(BuildFailureKind::Transient).elapsed_ms(2),
+        failure(BuildFailureKind::Transient)
+            .elapsed_ms(2)
+            .metrics(BuildMetrics {
+                cpu_time_ms: Some(123),
+                ..Default::default()
+            }),
     )
     .await;
     let attempt = only_attempt(&case, c).await;
@@ -706,6 +711,11 @@ async fn k14_a_transient_member_failure_with_budget_left_requeues_the_cluster() 
         "after 1: sb(A) Queued, attempt unchanged"
     );
     let attempts = case.attempts(A).await;
+    assert_eq!(
+        attempts[0].resource_usage.as_ref().unwrap()["cpu_time_ms"].as_u64(),
+        Some(123)
+    );
+    assert!(case.derivation_metrics(A).await.is_empty());
     assert!(
         attempts
             .first()
@@ -787,7 +797,12 @@ async fn k16_a_retry_budget_of_0_fails_the_cluster_on_the_first_member_failure()
         W2,
         &build,
         started.build.assignment_id,
-        failure(BuildFailureKind::Transient).elapsed_ms(2),
+        failure(BuildFailureKind::Transient)
+            .elapsed_ms(2)
+            .metrics(BuildMetrics {
+                disk_read_bytes: Some(0),
+                ..Default::default()
+            }),
     )
     .await;
     assert_eq!(
@@ -810,6 +825,9 @@ async fn k16_a_retry_budget_of_0_fails_the_cluster_on_the_first_member_failure()
         Some(&AttemptOutcome::Failed),
         "after 1: att(A)[0]"
     );
+    let usage = case.attempts(A).await.remove(0).resource_usage.unwrap();
+    assert_eq!(usage["disk_read_bytes"].as_u64(), Some(0));
+    assert!(case.derivation_metrics(A).await.is_empty());
     assert!(
         aborts_cluster(&case.signals(W1), started.attempt),
         "after 1: signals(W1) == [AbortCluster{{t1, _}}]"

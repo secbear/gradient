@@ -95,6 +95,20 @@ pub async fn open_failed_attempt<C: ConnectionTrait>(
     .await
 }
 
+pub async fn record_resource_usage<C: ConnectionTrait>(
+    db: &C,
+    dispatched_job: DispatchedJobId,
+    resource_usage: serde_json::Value,
+) -> Result<(), DbErr> {
+    Entity::update_many()
+        .col_expr(Column::ResourceUsage, Expr::value(resource_usage))
+        .filter(Column::DispatchedJob.eq(dispatched_job))
+        .filter(Column::ResourceUsage.is_null())
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 /// The miss budget is scoped to the driving evaluation, not the shared build's history.
 /// A new evaluation is retrying substitution from zero instead of escalating to a build.
 pub async fn substitute_miss_counts<C: ConnectionTrait>(

@@ -78,6 +78,7 @@ impl Scheduler {
 
     pub async fn handle_build_output(
         &self,
+        worker_id: &str,
         job_id: &str,
         build_id_str: &str,
         outputs: Vec<BuildOutput>,
@@ -88,13 +89,16 @@ impl Scheduler {
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid derivation_build: {}", build_id_str))?;
 
-        match self.active_job(job_id).await {
-            Some(PendingJob::Build(_)) => {}
-            Some(_) => anyhow::bail!("job {} is not a build job", job_id),
-            None => {
-                warn!(%job_id, "build output for unknown job - ignoring");
-                return Ok(());
-            }
+        let Some((dispatched_job, build)) = self.active_build_dispatch(worker_id, job_id).await
+        else {
+            warn!(%job_id, %worker_id, "build output without an active dispatch of this worker - ignoring");
+            return Ok(());
+        };
+        if build.derivation_build != derivation_build {
+            anyhow::bail!("build output does not match the dispatched build");
+        }
+        if let Some(metrics) = metrics.as_ref() {
+            self.record_attempt_metrics(dispatched_job, metrics).await;
         }
 
         self.graph
@@ -106,6 +110,29 @@ impl Scheduler {
             })
             .await
             .map(|_| ())
+    }
+
+    async fn record_attempt_metrics(
+        &self,
+        dispatched_job: DispatchedJobId,
+        metrics: &BuildMetrics,
+    ) {
+        let resource_usage = match serde_json::to_value(metrics) {
+            Ok(value) => value,
+            Err(e) => {
+                warn!(%dispatched_job, error = %e, "failed to serialize attempt resource usage");
+                return;
+            }
+        };
+        if let Err(e) = gradient_db::scheduling::build_attempt::record_resource_usage(
+            &self.db.worker_db,
+            dispatched_job,
+            resource_usage,
+        )
+        .await
+        {
+            warn!(%dispatched_job, error = %e, "failed to record attempt resource usage");
+        }
     }
 
     pub async fn handle_job_completed(&self, worker_id: &str, job_id: &str) -> Result<()> {
@@ -234,6 +261,11 @@ impl Scheduler {
         missing_paths: &[String],
         metrics: Option<BuildMetrics>,
     ) -> Result<()> {
+        if let Some(metrics) = metrics.as_ref()
+            && let Some((dispatched_job, _)) = self.active_build_dispatch(worker_id, job_id).await
+        {
+            self.record_attempt_metrics(dispatched_job, metrics).await;
+        }
         let worker = worker_id.to_owned();
         let released = self
             .call(|reply| SchedulerMsg::Release {

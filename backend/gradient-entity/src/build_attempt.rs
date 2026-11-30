@@ -96,6 +96,8 @@ pub struct Model {
     pub reason: Option<AttemptFailureReason>,
     pub failure_message: Option<String>,
     pub build_context: Json,
+    /// Worker-reported measurements for this attempt, independent of predictor history.
+    pub resource_usage: Option<Json>,
     pub build_started_at: Option<NaiveDateTime>,
     pub build_finished_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,

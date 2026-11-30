@@ -175,7 +175,10 @@ async fn m07_eval_history_takes_the_p95_rss_per_task_and_the_fleet_fetch_mean() 
 
 #[tokio::test]
 async fn m08_only_a_real_build_or_an_oom_kill_writes_a_metric_row() {
-    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
+    let case = SchedulerCase::start_with(shape().two(EvaluationId::now_v7()), |config| {
+        config.build.retry_backoff_secs = 0;
+    })
+    .await;
     case.connect(W1, w_all().slots(2), &[]).await;
     let (a, b) = (case.key(A).await, case.key(B).await);
 
@@ -202,13 +205,43 @@ async fn m08_only_a_real_build_or_an_oom_kill_writes_a_metric_row() {
         failure(BuildFailureKind::Permanent)
             .error("exit 1")
             .spans(vec![span(JobPhase::Build, 0, 1)])
-            .elapsed_ms(1),
+            .elapsed_ms(1)
+            .metrics(BuildMetrics {
+                cpu_time_ms: Some(2000),
+                build_time_ms: Some(3000),
+                peak_ram_mb: Some(512),
+                avg_cpu_pct: Some(42.5),
+                disk_read_bytes: Some(4096),
+                disk_write_bytes: Some(8192),
+                ..Default::default()
+            }),
     )
     .await;
     assert_eq!(
         case.derivation_metrics(A).await,
         vec![],
         "after 2: derivation_metric(A)"
+    );
+    let attempt = case.attempts(A).await.remove(0);
+    let usage = attempt.resource_usage.expect("failed attempt measurements");
+    assert_eq!(
+        (
+            usage["cpu_time_ms"].as_u64(),
+            usage["build_time_ms"].as_u64(),
+            usage["peak_ram_mb"].as_u64(),
+            usage["avg_cpu_pct"].as_f64(),
+            usage["disk_read_bytes"].as_u64(),
+            usage["disk_write_bytes"].as_u64(),
+        ),
+        (
+            Some(2000),
+            Some(3000),
+            Some(512),
+            Some(42.5),
+            Some(4096),
+            Some(8192)
+        ),
+        "failed attempt measurements do not become predictor samples"
     );
     case.check("step 2").await;
 
@@ -249,12 +282,47 @@ async fn m08_only_a_real_build_or_an_oom_kill_writes_a_metric_row() {
         Some((AttemptOutcome::Failed, Some(AttemptFailureReason::Oom))),
         "after 3: att(B)[0]"
     );
+    let usage = case.attempts(B).await.remove(0).resource_usage.unwrap();
+    assert_eq!(usage["peak_ram_mb"].as_u64(), Some(4000));
+    assert!(usage["cpu_time_ms"].is_null());
     assert_eq!(
         case.sb(B).await.status,
         BuildStatus::FailedTransient,
         "after 3: sb(B).status"
     );
     case.check("step 3").await;
+
+    case.requeue_transient_retries().await;
+    case.admit_startable_moves().await;
+    case.offers_full(W1).await;
+    case.score_all(W1).await;
+    let retry = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("B is retried");
+    assert_eq!(retry.job_id(), b);
+    case.report_building(W1, &b).await;
+    case.fail(
+        W1,
+        &b,
+        retry.assignment_id(),
+        failure(BuildFailureKind::Permanent).metrics(BuildMetrics {
+            cpu_time_ms: Some(123),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let attempts = case.attempts(B).await;
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        attempts[0].resource_usage.as_ref().unwrap()["peak_ram_mb"].as_u64(),
+        Some(4000)
+    );
+    assert_eq!(
+        attempts[1].resource_usage.as_ref().unwrap()["cpu_time_ms"].as_u64(),
+        Some(123)
+    );
+    case.check("step 4").await;
 
     case.finish().await;
 }

@@ -38,6 +38,26 @@ cat ~/.ssh/gradient.pub
 - Each key has a single owner.
 - The SSH user name and the project name share one value. A key can open every project of its user.
 
+Alternatively, set `services.gradient.ssh.certificateAuthoritiesFile` to a JSON policy. Each binding maps signed principals to a stable Gradient user ID:
+
+```json
+{
+  "authorities": [{
+    "public_key": "<OpenSSH CA public key>",
+    "bindings": [{"principals": ["builder"], "user_id": "<Gradient user ID>"}]
+  }],
+  "revoked_key_fingerprints": []
+}
+```
+
+The user must exist and have project access. Account renames do not change the binding. Set `nix.gradient-ssh.certificateFile` to the matching user certificate.
+
+New connections and open-session access checks reload the policy. Checks occur at most 60 seconds apart. Certificate expiry closes the connection.
+
+Revoked fingerprints use SHA256 and identify a certificate's underlying public key or its signing CA. Certificate logins support project stores only. Exec-job gateway logins and certificates with critical options are rejected. Registered-key authentication remains independent.
+
+RSA certificate authority signatures must use SHA256 or SHA512, not SHA1.
+
 ## 3. Add the Client Module
 
 The `client` module registers Gradient as a Nix remote builder over SSH. CI workers then take over builds for every system listed in the configuration.

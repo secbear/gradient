@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::certificates::{CertificateAuthorities, CertificateIdentity};
 use crate::gateway_user::parse_login;
 use crate::session::{Session, SshHandles};
 use crate::store::SshBackend;
@@ -14,7 +15,118 @@ use gradient_types::permissions::{
 use gradient_types::*;
 use russh::keys::{HashAlg, PublicKey};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+use ssh_key::Certificate;
 use std::sync::Arc;
+
+#[derive(Clone)]
+pub(crate) enum Credential {
+    RegisteredKey(String),
+    Certificate(Arc<CertificateCredential>),
+}
+
+pub(crate) struct CertificateCredential {
+    pub certificate: Certificate,
+    pub identity: CertificateIdentity,
+}
+
+pub(crate) async fn authorize_certificate(
+    handles: &SshHandles,
+    login: &str,
+    certificate: &Certificate,
+) -> Result<(Arc<Session>, Credential), Rejected> {
+    let login = parse_login(login).map_err(|_| Rejected)?;
+    if login.target.is_some() {
+        return Err(Rejected);
+    }
+    let result = async {
+        let identity = certificate_identity(handles, certificate).await?;
+        let Some(access) =
+            find_certificate_project_access(handles, &login.project, &identity).await?
+        else {
+            return Ok(None);
+        };
+        let session = Session::open(
+            handles.clone(),
+            access.user,
+            access.project,
+            access.permissions,
+            access.caches,
+            true,
+        )
+        .await?;
+        let credential = Credential::Certificate(Arc::new(CertificateCredential {
+            certificate: certificate.clone(),
+            identity,
+        }));
+        Ok::<_, anyhow::Error>(Some((Arc::new(session), credential)))
+    }
+    .await;
+    match result {
+        Ok(Some(login)) => Ok(login),
+        Ok(None) => Err(Rejected),
+        Err(error) => {
+            tracing::warn!(%error, "SSH certificate login refused");
+            Err(Rejected)
+        }
+    }
+}
+
+async fn certificate_identity(
+    handles: &SshHandles,
+    certificate: &Certificate,
+) -> anyhow::Result<CertificateIdentity> {
+    let path = handles
+        .db
+        .config
+        .ssh
+        .certificate_authorities_file
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("SSH certificate authentication is disabled"))?;
+    CertificateAuthorities::load(path)
+        .await?
+        .identify(certificate)
+}
+
+async fn find_certificate_project_access(
+    handles: &SshHandles,
+    project_name: &str,
+    identity: &CertificateIdentity,
+) -> anyhow::Result<Option<UserProjectAccess>> {
+    let Some(user) = by_id::<EUser, _>(&handles.db.web_db, identity.user_id).await? else {
+        return Ok(None);
+    };
+    user_project_access(handles, user, project_name).await
+}
+
+pub(crate) async fn check_session_access(
+    session: &Session,
+    credential: &Credential,
+) -> anyhow::Result<bool> {
+    match credential {
+        Credential::RegisteredKey(fingerprint) => {
+            check_session_access_still_matches_login(session, fingerprint).await
+        }
+        Credential::Certificate(login) => {
+            if certificate_identity(&session.handles, &login.certificate).await? != login.identity {
+                return Ok(false);
+            }
+            let access = find_certificate_project_access(
+                &session.handles,
+                &session.project.name,
+                &login.identity,
+            )
+            .await?;
+            Ok(access.is_some_and(|access| {
+                session.matches_user_project_permissions_and_readable_cache_ids_if_not_closed(
+                    access.user.id,
+                    access.project.id,
+                    access.permissions,
+                    &access.caches,
+                )
+            }))
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("unknown key or project")]
@@ -42,6 +154,10 @@ pub async fn authorize(
 
 struct SshKeyProjectLoginRecord {
     key: MUserSshKey,
+    access: UserProjectAccess,
+}
+
+struct UserProjectAccess {
     user: MUser,
     project: MProject,
     permissions: PermissionMask,
@@ -70,10 +186,10 @@ async fn load_session(
     Ok(Some(
         Session::open(
             handles.clone(),
-            login.user,
-            login.project,
-            login.permissions,
-            login.caches,
+            login.access.user,
+            login.access.project,
+            login.access.permissions,
+            login.access.caches,
             true,
         )
         .await?,
@@ -92,10 +208,10 @@ pub async fn check_session_access_still_matches_login(
     .await?;
     Ok(login.is_some_and(|login| {
         session.matches_user_project_permissions_and_readable_cache_ids_if_not_closed(
-            login.user.id,
-            login.project.id,
-            login.permissions,
-            &login.caches,
+            login.access.user.id,
+            login.access.project.id,
+            login.access.permissions,
+            &login.access.caches,
         )
     }))
 }
@@ -113,12 +229,23 @@ async fn find_user_project_permission_mask_and_caches_by_ssh_key_fingerprint_and
         return Ok(None);
     };
 
-    let Some(user) = by_id::<EUser, _>(&handles.db.web_db, key.user)
-        .await?
-        .filter(|u| u.active)
-    else {
+    let Some(user) = by_id::<EUser, _>(&handles.db.web_db, key.user).await? else {
         return Ok(None);
     };
+    let Some(access) = user_project_access(handles, user, project_name).await? else {
+        return Ok(None);
+    };
+    Ok(Some(SshKeyProjectLoginRecord { key, access }))
+}
+
+async fn user_project_access(
+    handles: &SshHandles,
+    user: MUser,
+    project_name: &str,
+) -> anyhow::Result<Option<UserProjectAccess>> {
+    if !user.active {
+        return Ok(None);
+    }
 
     let Some(project) =
         gradient_db::lookup::get_project_by_name(&handles.db, user.id, project_name.to_string())
@@ -136,8 +263,7 @@ async fn find_user_project_permission_mask_and_caches_by_ssh_key_fingerprint_and
 
     let caches =
         gradient_db::cache_paths::project_read_caches(&handles.db.web_db, project.id).await?;
-    Ok(Some(SshKeyProjectLoginRecord {
-        key,
+    Ok(Some(UserProjectAccess {
         user,
         project,
         permissions,
@@ -244,13 +370,210 @@ async fn load_project_store_backend_record_for_api_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_fixtures::mock::mock_db;
+    use gradient_fixtures::mock::{mock_db, raw_statements};
     use gradient_test_support::state::TestState;
     use sea_orm::Value;
     use std::collections::BTreeMap;
 
     const KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHfwJ61+Nu5yJhfB3PfAyywWMtpJcwybHAVPzGWnPQ6v test";
+
+    fn issued_certificate_policy() -> (tempfile::NamedTempFile, Certificate) {
+        use ssh_key::{
+            Algorithm, PrivateKey,
+            certificate::{Builder, CertType},
+        };
+        let mut rng = rand::rng();
+        let issuer = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let leaf = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut builder = Builder::new_with_random_nonce(
+            &mut rng,
+            leaf.public_key().key_data().clone(),
+            now - 60,
+            now + 300,
+        )
+        .unwrap();
+        builder.cert_type(CertType::User).unwrap();
+        builder.valid_principal("builder").unwrap();
+        let certificate = builder.sign(&issuer).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let policy = format!(
+            r#"{{"authorities":[{{"public_key":{key},"bindings":[{{"principals":["builder"],"user_id":{user}}}]}}]}}"#,
+            key = serde_json::to_string(&issuer.public_key().to_openssh().unwrap()).unwrap(),
+            user = serde_json::to_string(&gradient_fixtures::ids::user_id()).unwrap(),
+        );
+        std::fs::write(file.path(), policy).unwrap();
+        (file, certificate)
+    }
+
+    #[tokio::test]
+    async fn certificate_login_is_disabled_by_default() {
+        let (_policy, certificate) = issued_certificate_policy();
+        let state = TestState::new().build();
+        let handles = SshHandles::for_tests(&state);
+        assert!(
+            authorize_certificate(&handles, "project", &certificate)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn certificate_expiry_wait_is_bounded_without_expiring_registered_keys() {
+        let (policy, certificate) = issued_certificate_policy();
+        let identity = CertificateAuthorities::load(policy.path().to_str().unwrap())
+            .await
+            .unwrap()
+            .identify(&certificate)
+            .unwrap();
+        let credential = Credential::Certificate(Arc::new(CertificateCredential {
+            certificate,
+            identity,
+        }));
+        let expiry = crate::server::wait_for_credential_expiry(&credential);
+        tokio::pin!(expiry);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(290), &mut expiry)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(11), &mut expiry)
+                .await
+                .is_ok()
+        );
+        let key = Credential::RegisteredKey("SHA256:fixture".into());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                crate::server::wait_for_credential_expiry(&key)
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trusted_certificate_cannot_open_a_project_without_a_grant() {
+        let (policy, certificate) = issued_certificate_policy();
+        let path = policy.path().to_str().unwrap().to_owned();
+        let user = MUser {
+            username: "Build-Account".into(),
+            ..gradient_fixtures::rows::user()
+        };
+        let db = mock_db()
+            .append_query_results([vec![user]])
+            .append_query_results([Vec::<MProject>::new()])
+            .into_connection();
+        let state = TestState::new()
+            .web_db(db.clone())
+            .config(move |cfg| cfg.ssh.certificate_authorities_file = Some(path))
+            .build();
+        assert!(
+            authorize_certificate(&SshHandles::for_tests(&state), "private", &certificate)
+                .await
+                .is_err()
+        );
+        let log = raw_statements(db.into_transaction_log());
+        let lookup = &log[0];
+        assert!(
+            lookup.sql.contains("WHERE \"user\".\"id\" = $1"),
+            "{lookup:?}"
+        );
+        assert_eq!(
+            lookup.values.as_ref().unwrap().0[0],
+            Value::from(gradient_fixtures::ids::user_id().into_inner())
+        );
+        assert!(log[1].sql.contains("\"project_access\".\"user\" = $1"));
+    }
+
+    #[tokio::test]
+    async fn certificate_login_preserves_project_permissions_and_policy_revocation_closes_its_session()
+     {
+        use gradient_types::permissions::{Permission, mask_from};
+        let (policy, certificate) = issued_certificate_policy();
+        let path = policy.path().to_str().unwrap().to_owned();
+        let user = MUser {
+            username: "Build-Account".into(),
+            ..gradient_fixtures::rows::user()
+        };
+        let project = gradient_fixtures::rows::project();
+        let role = MRole {
+            id: RoleId::now_v7(),
+            permission: mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]),
+            ..Default::default()
+        };
+        let access = MProjectAccess {
+            project: project.id,
+            user: user.id,
+            role: role.id,
+            ..Default::default()
+        };
+        let mut db = mock_db();
+        for _ in 0..4 {
+            db = db
+                .append_query_results([vec![user.clone()]])
+                .append_query_results([vec![project.clone()]])
+                .append_query_results([vec![access.clone()]])
+                .append_query_results([vec![role.clone()]])
+                .append_query_results([Vec::<BTreeMap<String, Value>>::new()]);
+        }
+        let db = db
+            .append_query_results([vec![MUser {
+                active: false,
+                ..user.clone()
+            }]])
+            .into_connection();
+        let state = TestState::new()
+            .web_db(db)
+            .config(move |cfg| cfg.ssh.certificate_authorities_file = Some(path))
+            .build();
+        assert!(
+            authorize_certificate(
+                &SshHandles::for_tests(&state),
+                &format!("{}/task", project.name),
+                &certificate
+            )
+            .await
+            .is_err()
+        );
+        let (session, credential) =
+            authorize_certificate(&SshHandles::for_tests(&state), &project.name, &certificate)
+                .await
+                .unwrap();
+        assert_eq!(session.user.id, user.id);
+        assert_eq!(session.user.username, "Build-Account");
+        assert_eq!(session.project.id, project.id);
+        assert!(session.may(Permission::TriggerEvaluation));
+        assert!(!session.may(Permission::ManageMembers));
+        assert!(!session.may(Permission::OpenJobTerminal));
+        assert!(session.target.is_none());
+        assert!(!session.closed.is_cancelled());
+        assert!(check_session_access(&session, &credential).await.unwrap());
+        let policy_contents = std::fs::read_to_string(policy.path()).unwrap();
+        std::fs::write(policy.path(), r#"{"authorities":[]}"#).unwrap();
+        assert!(check_session_access(&session, &credential).await.is_err());
+        assert!(
+            !crate::server::recheck_session_access_and_cancel_on_change_or_error(
+                &session,
+                &credential
+            )
+            .await
+        );
+        assert!(session.closed.is_cancelled());
+        assert!(!session.may(Permission::TriggerEvaluation));
+        std::fs::write(policy.path(), policy_contents).unwrap();
+        let (session, credential) =
+            authorize_certificate(&SshHandles::for_tests(&state), &project.name, &certificate)
+                .await
+                .unwrap();
+        assert!(check_session_access(&session, &credential).await.unwrap());
+        assert!(!check_session_access(&session, &credential).await.unwrap());
+    }
 
     #[test]
     fn fingerprints_match_the_web_format() {
@@ -259,6 +582,87 @@ mod tests {
             fingerprint(&key),
             "SHA256:oriknbp5Jg0jqvSVYJ2XG6wWsyBelapZTV+AMQTOowo"
         );
+    }
+
+    #[tokio::test]
+    async fn registered_key_login_preserves_gateway_grants_caches_and_usage_tracking() {
+        use crate::gateway_user::GatewayTarget;
+        use gradient_types::permissions::{Permission, mask_from};
+        let user = gradient_fixtures::rows::user();
+        let project = gradient_fixtures::rows::project();
+        let key = MUserSshKey {
+            user: user.id,
+            ..Default::default()
+        };
+        let role = MRole {
+            id: RoleId::now_v7(),
+            permission: mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]),
+            ..Default::default()
+        };
+        let access = MProjectAccess {
+            project: project.id,
+            user: user.id,
+            role: role.id,
+            ..Default::default()
+        };
+        let cache = CacheId::now_v7();
+        let mut db = mock_db();
+        for index in 0..2 {
+            db = db
+                .append_query_results([vec![key.clone()]])
+                .append_query_results([vec![user.clone()]])
+                .append_query_results([vec![project.clone()]])
+                .append_query_results([vec![access.clone()]])
+                .append_query_results([vec![role.clone()]])
+                .append_query_results([vec![BTreeMap::from([(
+                    "cache".to_owned(),
+                    Value::from(cache.into_inner()),
+                )])]]);
+            if index == 0 {
+                db = db.append_query_results([vec![key.clone()]]);
+            }
+        }
+        let db = db.into_connection();
+        let (policy, _) = issued_certificate_policy();
+        std::fs::write(policy.path(), r#"{"authorities":[]}"#).unwrap();
+        let path = policy.path().to_str().unwrap().to_owned();
+        let state = TestState::new()
+            .web_db(db.clone())
+            .config(move |cfg| cfg.ssh.certificate_authorities_file = Some(path))
+            .build();
+        let session = authorize(
+            &SshHandles::for_tests(&state),
+            &format!("{}/task", project.name),
+            "SHA256:known",
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.user.id, user.id);
+        assert_eq!(session.project.id, project.id);
+        assert_eq!(session.permissions, role.permission);
+        assert_eq!(
+            session.readable_cache_ids_or_closed_error().unwrap(),
+            &[cache]
+        );
+        assert!(matches!(&session.target, Some(GatewayTarget::Task(name)) if name == "task"));
+        assert!(
+            check_session_access(&session, &Credential::RegisteredKey("SHA256:known".into()))
+                .await
+                .unwrap()
+        );
+        let log = raw_statements(db.into_transaction_log());
+        let update = log
+            .iter()
+            .find(|statement| statement.sql.starts_with("UPDATE \"user_ssh_key\""))
+            .unwrap();
+        assert!(update.sql.contains("\"last_used_at\" = $1"));
+        assert!(matches!(
+            update.values.as_ref().unwrap().0[0],
+            Value::ChronoDateTime(Some(_))
+        ));
+        assert!(session.may(Permission::TriggerEvaluation));
+        session.closed.cancel();
+        assert!(!session.may(Permission::TriggerEvaluation));
     }
 
     #[tokio::test]

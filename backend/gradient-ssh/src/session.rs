@@ -104,6 +104,6 @@ impl Session {
     }
 
     pub fn may(&self, permission: Permission) -> bool {
-        mask_grants(self.permissions, permission)
+        !self.closed.is_cancelled() && mask_grants(self.permissions, permission)
     }
 }

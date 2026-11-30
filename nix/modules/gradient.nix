@@ -554,6 +554,12 @@ in {
       ssh = {
         enable = lib.mkEnableOption "Nix daemon via SSH for `ssh-ng://` substituters, `nix copy` and `nixos-rebuild --build-host`, plus gRPC on web port for same `grpc://` store of nix-grpc-store (project API key in `token-file`)";
 
+        certificateAuthoritiesFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = "File containing trusted SSH user certificate authorities and principal bindings.";
+        };
+
         hostKeyFile = lib.mkOption {
           type = lib.types.nullOr lib.types.path;
           default = null;
@@ -745,6 +751,8 @@ in {
             GRADIENT_GITEA_APP_CLIENT_SECRET_FILE = "%d/gradient_gitea_app_client_secret";
           } // lib.optionalAttrs (cfg.ssh.enable && cfg.ssh.hostKeyFile != null) {
             GRADIENT_SSH_HOST_KEY_FILE = "%d/gradient_ssh_host_key";
+          } // lib.optionalAttrs (cfg.ssh.enable && cfg.ssh.certificateAuthoritiesFile != null) {
+            GRADIENT_SSH_CERTIFICATE_AUTHORITIES_FILE = toString cfg.ssh.certificateAuthoritiesFile;
           } // lib.optionalAttrs (cfg.metrics.tokenFile != null) {
             GRADIENT_METRICS_TOKEN_FILE = "%d/gradient_metrics_token";
           } // serverOptions.environment cfg // lib.mapAttrs (_: environmentValue) cfg.environmentVariables;

@@ -32,9 +32,14 @@ in {
       type = lib.types.str;
       example = "/run/secrets/gradient-ssh-key";
       description = ''
-        File containing the SSH private key. Its public key must be registered in Gradient for a
-        user with the `TriggerEvaluation` permission in {option}`nix.gradient-ssh.project`.
+        File containing the SSH private key used to authenticate to Gradient.
       '';
+    };
+
+    certificateFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "File containing the SSH user certificate for the configured private key.";
     };
 
     systems = lib.mkOption {
@@ -81,6 +86,7 @@ in {
         User ${cfg.project}
         Port ${toString cfg.port}
         IdentityFile ${cfg.identityFile}
+        ${lib.optionalString (cfg.certificateFile != null) ''CertificateFile "${lib.escape [ "\\" "\"" ] cfg.certificateFile}"''}
         IPQoS cs0
     '';
   };

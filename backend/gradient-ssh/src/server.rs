@@ -4,30 +4,44 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::auth::{authorize, check_session_access_still_matches_login, fingerprint};
+use crate::auth::{
+    Credential, authorize, authorize_certificate, check_session_access, fingerprint,
+};
 use crate::gateway::{TerminalSize, run_forward, run_shell};
 use crate::gateway_user::{GatewayTarget, gateway_shell_kind};
 use crate::roots::Roots;
 use crate::session::{Session, SshHandles};
 use gradient_types::events::access_recheck::wait_until_access_check_fails;
-use russh::keys::PrivateKey;
-use russh::server::{
-    Auth, ChannelOpenHandle, Handle, Msg, Session as SshSession, VerifiedPublicKey,
-};
-use russh::{Channel, ChannelId, ChannelOpenFailure, Disconnect, MethodKind, MethodSet, Pty};
+use gradient_util::shutdown::CancellationToken;
+use russh::keys::{Algorithm, HashAlg, PrivateKey};
+use russh::server::{Auth, ChannelOpenHandle, Msg, Session as SshSession, VerifiedPublicKey};
+use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty};
+use ssh_key::Certificate;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
-pub fn config(host_key: PrivateKey) -> russh::server::Config {
+pub fn config(host_key: PrivateKey, certificate_authentication: bool) -> russh::server::Config {
+    let mut preferred = gradient_util::ssh::ALGORITHMS;
+    if certificate_authentication {
+        // Russh also uses host-key preferences to advertise user signature algorithms.
+        preferred.key.to_mut().extend([
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            },
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha256),
+            },
+        ]);
+    }
     russh::server::Config {
         methods: MethodSet::from(&[MethodKind::PublicKey][..]),
         keys: vec![host_key],
         auth_rejection_time: Duration::from_secs(1),
         auth_rejection_time_initial: Some(Duration::ZERO),
         inactivity_timeout: Some(Duration::from_secs(3600)),
-        preferred: gradient_util::ssh::ALGORITHMS,
+        preferred,
         ..Default::default()
     }
 }
@@ -51,7 +65,8 @@ impl russh::server::Server for SshServer {
             handles: self.handles.clone(),
             roots: self.roots.clone(),
             session: None,
-            fingerprint: String::new(),
+            credential: None,
+            closed: self.handles.db.shutdown.child_token(),
             channels: HashMap::new(),
             sizes: HashMap::new(),
         }
@@ -62,7 +77,8 @@ pub struct Connection {
     handles: SshHandles,
     roots: Arc<Roots>,
     session: Option<Arc<Session>>,
-    fingerprint: String,
+    credential: Option<Credential>,
+    closed: CancellationToken,
     channels: HashMap<ChannelId, Channel<Msg>>,
     sizes: HashMap<ChannelId, watch::Sender<(u16, u16)>>,
 }
@@ -73,8 +89,15 @@ fn terminal_size(cols: u32, rows: u32) -> (u16, u16) {
 }
 
 impl Connection {
+    pub(crate) fn closed(&self) -> CancellationToken {
+        self.closed.clone()
+    }
+
     fn gateway_target(&self) -> Option<(Arc<Session>, GatewayTarget)> {
         let session = self.session.clone()?;
+        if session.closed.is_cancelled() {
+            return None;
+        }
         let target = session.target.clone()?;
         Some((session, target))
     }
@@ -117,42 +140,49 @@ impl Connection {
 
 async fn recheck_connection_access_and_disconnect_if_changed(
     session: Arc<Session>,
-    fingerprint: String,
-    connection: Handle,
+    credential: Credential,
+    connection_closed: CancellationToken,
 ) {
     let access_lost = wait_until_access_check_fails(
         session.handles.db.events.subscribe(),
         Some(session.user.id),
         || {
             let session = Arc::clone(&session);
-            let fingerprint = fingerprint.clone();
+            let credential = credential.clone();
             async move {
-                recheck_session_ssh_key_login_from_database_and_cancel_token_on_change_or_error(
-                    &session,
-                    &fingerprint,
-                )
-                .await
+                recheck_session_access_and_cancel_on_change_or_error(&session, &credential).await
             }
         },
     );
     tokio::select! {
-        () = session.closed.cancelled() => return,
+        () = session.closed.cancelled() => {},
         () = access_lost => {}
+        () = wait_for_credential_expiry(&credential) => {}
     }
-    let _ = connection
-        .disconnect(
-            Disconnect::ByApplication,
-            "The server failed to re-check this key's access to the project, or access changed. Reconnect.".to_owned(),
-            String::new(),
-        )
-        .await;
+    session.closed.cancel();
+    connection_closed.cancel();
 }
 
-pub(crate) async fn recheck_session_ssh_key_login_from_database_and_cancel_token_on_change_or_error(
+pub(crate) async fn wait_for_credential_expiry(credential: &Credential) {
+    if let Credential::Certificate(login) = credential
+        && let Some(expiry) = login.certificate.valid_before_time()
+    {
+        tokio::time::sleep(
+            expiry
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or_default(),
+        )
+        .await;
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+pub(crate) async fn recheck_session_access_and_cancel_on_change_or_error(
     session: &Session,
-    fingerprint: &str,
+    credential: &Credential,
 ) -> bool {
-    match check_session_access_still_matches_login(session, fingerprint).await {
+    match check_session_access(session, credential).await {
         Ok(true) => return true,
         Ok(false) => {}
         Err(error) => {
@@ -168,6 +198,7 @@ pub(crate) async fn recheck_session_ssh_key_login_from_database_and_cancel_token
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.closed.cancel();
         if let Some(session) = &self.session {
             session.closed.cancel();
         }
@@ -186,22 +217,47 @@ impl russh::server::Handler for Connection {
         match authorize(&self.handles, user, &fingerprint).await {
             Ok(session) => {
                 self.session = Some(session);
-                self.fingerprint = fingerprint;
+                self.credential = Some(Credential::RegisteredKey(fingerprint));
                 Ok(Auth::Accept)
             }
             Err(_) => Ok(Auth::reject()),
         }
     }
 
-    async fn auth_succeeded(&mut self, session: &mut SshSession) -> Result<(), Self::Error> {
-        if let Some(user_session) = self.session.clone() {
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        certificate: &Certificate,
+    ) -> Result<Auth, Self::Error> {
+        match authorize_certificate(&self.handles, user, certificate).await {
+            Ok((session, credential)) => {
+                if let Credential::Certificate(login) = &credential {
+                    let identity = &login.identity;
+                    tracing::info!(authority = %identity.authority, key = %identity.key,
+                        certificate_id = %certificate.key_id(), serial = certificate.serial(),
+                        principal = %identity.principal, user_id = %identity.user_id,
+                        username = %session.user.username,
+                        project = %session.project.name, "SSH certificate authenticated");
+                }
+                self.session = Some(session);
+                self.credential = Some(credential);
+                Ok(Auth::Accept)
+            }
+            Err(_) => Ok(Auth::reject()),
+        }
+    }
+
+    async fn auth_succeeded(&mut self, _session: &mut SshSession) -> Result<(), Self::Error> {
+        if let (Some(user_session), Some(credential)) =
+            (self.session.clone(), self.credential.clone())
+        {
             self.handles
                 .db
                 .shutdown
                 .spawn(recheck_connection_access_and_disconnect_if_changed(
                     user_session,
-                    self.fingerprint.clone(),
-                    session.handle(),
+                    credential,
+                    self.closed.clone(),
                 ));
         }
         Ok(())
@@ -213,6 +269,16 @@ impl russh::server::Handler for Connection {
         reply: ChannelOpenHandle,
         _session: &mut SshSession,
     ) -> Result<(), Self::Error> {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.closed.is_cancelled())
+        {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
@@ -231,6 +297,9 @@ impl russh::server::Handler for Connection {
         else {
             return session.channel_failure(id);
         };
+        if user_session.closed.is_cancelled() {
+            return session.channel_failure(id);
+        }
 
         session.channel_success(id)?;
         let handle = session.handle();
@@ -238,13 +307,13 @@ impl russh::server::Handler for Connection {
         let roots = self.roots.clone();
         match crate::commands::parse(&line) {
             Ok(command) => {
-                self.handles.db.shutdown.spawn(crate::exec::run(
-                    command,
-                    channel,
-                    handle,
-                    user_session,
-                    roots,
-                ));
+                self.handles.db.shutdown.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        () = user_session.closed.cancelled() => {},
+                        () = crate::exec::run(command, channel, handle, Arc::clone(&user_session), roots) => {},
+                    }
+                });
             }
             Err(error) => {
                 self.handles

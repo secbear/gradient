@@ -708,9 +708,9 @@ mod tests {
         let session = session_in(TestState::new().web_db(db.clone())).await;
 
         assert!(
-            !crate::server::recheck_session_ssh_key_login_from_database_and_cancel_token_on_change_or_error(
+            !crate::server::recheck_session_access_and_cancel_on_change_or_error(
                 &session,
-                "SHA256:known",
+                &crate::auth::Credential::RegisteredKey("SHA256:known".to_owned()),
             )
             .await
         );

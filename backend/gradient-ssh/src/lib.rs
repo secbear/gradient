@@ -108,15 +108,29 @@ async fn run_connection(
         socket.set_nodelay(true)?;
     }
     let closed = handler.closed();
+    let pending = handler.pending_channels();
     // Socket shutdown bypasses SSH channel backpressure when access is revoked.
     let disconnect = socket2::SockRef::from(&socket).try_clone()?;
+    let mut running = tokio::select! {
+        biased;
+        () = closed.cancelled() => {
+            pending.lock().clear();
+            disconnect.shutdown(std::net::Shutdown::Both)?;
+            return Ok(());
+        },
+        result = russh::server::run_stream(config, socket, handler) => result?,
+    };
     tokio::select! {
         biased;
         () = closed.cancelled() => {
-            disconnect.shutdown(std::net::Shutdown::Both)?;
+            // Dropping unread receivers unblocks russh's channel sends before we join it.
+            pending.lock().clear();
+            let disconnected = disconnect.shutdown(std::net::Shutdown::Both);
+            let _ = running.await;
+            disconnected?;
             Ok(())
         },
-        result = async { russh::server::run_stream(config, socket, handler).await?.await } => result,
+        result = &mut running => result,
     }
 }
 
@@ -132,6 +146,94 @@ mod tests {
     use tokio::time::timeout;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+    struct KnownHost(russh::keys::PublicKey);
+
+    impl russh::client::Handler for KnownHost {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(
+                matches!(key, russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } if key == &self.0),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_certificate_releases_a_session_blocked_on_unread_channel_data() {
+        use gradient_fixtures::{mock::mock_db, rows};
+        use gradient_types::events::audit::{Action, Audited};
+        use gradient_types::{MProjectAccess, MRole};
+        use ssh_key::certificate::Builder;
+
+        for starts_daemon in [false, true] {
+            timeout(Duration::from_secs(5), async {
+            let mut rng = rand::rng();
+            let issuer = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+            let leaf = Arc::new(PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap());
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            let mut certificate = Builder::new_with_random_nonce(&mut rng, leaf.public_key().key_data().clone(), now - 60, now + 300).unwrap();
+            certificate.valid_principal("builder").unwrap();
+            let certificate = certificate.sign(&issuer).unwrap();
+            let user = rows::user();
+            let project = rows::project();
+            let role = MRole { permission: i64::MAX, ..Default::default() };
+            let access = MProjectAccess { project: project.id, user: user.id, role: role.id, ..Default::default() };
+            let db = mock_db()
+                .append_query_results([vec![user.clone()]])
+                .append_query_results([vec![project.clone()]])
+                .append_query_results([vec![access]])
+                .append_query_results([vec![role]])
+                .append_query_results([Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new()])
+                .into_connection();
+            let policy = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(policy.path(), format!(
+                r#"{{"authorities":[{{"public_key":{key},"bindings":[{{"principals":["builder"],"user_id":{user}}}]}}]}}"#,
+                key = serde_json::to_string(&issuer.public_key().to_openssh().unwrap()).unwrap(),
+                user = serde_json::to_string(&user.id).unwrap(),
+            )).unwrap();
+            let path = policy.path().to_str().unwrap().to_owned();
+            let state = TestState::new().web_db(db).config(move |cfg| cfg.ssh.certificate_authorities_file = Some(path)).build();
+            let mut server = server::SshServer::new(SshHandles::for_tests(&state), Arc::new(roots::Roots::new(ROOTS_TTL)));
+            let host_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+            let known_host = KnownHost(host_key.public_key().clone());
+            let mut config = server::config(host_key, true);
+            config.channel_buffer_size = 1;
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (socket, address) = listener.accept().await.unwrap();
+            let handler = server.new_client(Some(address));
+            let pending = handler.pending_channels();
+            let retired = Arc::downgrade(&pending);
+            drop(pending);
+            let closed = handler.closed();
+            let running = state.shutdown.spawn(run_connection(Arc::new(config), socket, handler));
+            let mut client = russh::client::connect_stream(Arc::new(russh::client::Config::default()), peer, known_host).await.unwrap();
+            assert!(client.authenticate_openssh_cert(&project.name, leaf, certificate).await.unwrap().success());
+            let mut channel = client.channel_open_session().await.unwrap();
+            if starts_daemon {
+                channel.exec(true, "nix-daemon --stdio").await.unwrap();
+                assert!(matches!(channel.wait().await, Some(russh::ChannelMsg::Success)));
+            } else {
+                channel.data_bytes("first").await.unwrap();
+                channel.data_bytes("second").await.unwrap();
+                // The undrained first channel prevents the server from answering another request.
+                assert!(timeout(Duration::from_millis(100), client.channel_open_session()).await.is_err());
+            }
+            assert!(!closed.is_cancelled());
+            std::fs::write(policy.path(), r#"{"authorities":[]}"#).unwrap();
+            state.events.publish(Audited { action: Action::ProjectUpdate, user: Some(user.id), owner: Default::default(), metadata: None });
+            closed.cancelled().await;
+            running.await.expect("connection task panicked").unwrap();
+            assert!(retired.upgrade().is_none(), "SSH session retained its pending channel receivers after revocation");
+            let _ = client.await;
+            assert!(state.shutdown.cancel_and_drain(TEST_TIMEOUT).await, "revoked session retained active channel work");
+        }).await.expect("revoked SSH session did not terminate");
+        }
+    }
 
     #[test]
     fn certificate_authentication_advertises_rsa_sha2_without_changing_default_algorithms() {

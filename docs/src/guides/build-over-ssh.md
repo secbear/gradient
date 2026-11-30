@@ -52,11 +52,11 @@ Alternatively, set `services.gradient.ssh.certificateAuthoritiesFile` to a JSON 
 
 The user must exist and have project access. Account renames do not change the binding. Set `nix.gradient-ssh.certificateFile` to the matching user certificate.
 
-New connections and open-session access checks reload the policy. Checks occur at most 60 seconds apart. Certificate expiry closes the connection.
+New connections and open-session access checks reload the policy. Access checks use a 60-second polling interval and relevant access-change events. Certificate expiry closes the connection.
 
 Revoked fingerprints use SHA256 and identify a certificate's underlying public key or its signing CA. Certificate logins support project stores only. Exec-job gateway logins and certificates with critical options are rejected. Registered-key authentication remains independent.
 
-RSA certificate authority signatures must use SHA256 or SHA512, not SHA1.
+RSA certificate authority and client authentication signatures must use SHA256 or SHA512, not SHA1.
 
 ## 3. Add the Client Module
 

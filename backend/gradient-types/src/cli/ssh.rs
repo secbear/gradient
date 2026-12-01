@@ -21,4 +21,6 @@ pub struct SshArgs {
     #[arg(id = "ssh-port", value_parser = port_in_range, default_value_t = 2222)]
     pub port: u16,
     pub host_key_file: Option<String>,
+    /// File containing trusted SSH user certificate authorities and principal bindings.
+    pub certificate_authorities_file: Option<String>,
 }

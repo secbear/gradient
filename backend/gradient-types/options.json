@@ -1471,6 +1471,16 @@
     "values": []
   },
   {
+    "group": "ssh",
+    "field": "certificate_authorities_file",
+    "flag": "ssh-certificate-authorities-file",
+    "env": "GRADIENT_SSH_CERTIFICATE_AUTHORITIES_FILE",
+    "type": "Option<String>",
+    "description": "File containing trusted SSH user certificate authorities and principal bindings.",
+    "default": null,
+    "values": []
+  },
+  {
     "group": "exec",
     "field": "enable",
     "flag": "exec-enable",

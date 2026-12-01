@@ -496,6 +496,12 @@ in {
       ssh = {
         enable = lib.mkEnableOption "the Nix daemon over SSH for `ssh-ng://` substituters, `nix copy` and `nixos-rebuild --build-host`";
 
+        certificateAuthoritiesFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = "File containing trusted SSH user certificate authorities and principal bindings.";
+        };
+
         hostKeyFile = lib.mkOption {
           type = lib.types.nullOr lib.types.path;
           default = null;
@@ -672,6 +678,8 @@ in {
             GRADIENT_GITHUB_APP_WEBHOOK_SECRET_FILE = "%d/gradient_github_app_webhook_secret";
           } // lib.optionalAttrs (cfg.ssh.enable && cfg.ssh.hostKeyFile != null) {
             GRADIENT_SSH_HOST_KEY_FILE = "%d/gradient_ssh_host_key";
+          } // lib.optionalAttrs (cfg.ssh.enable && cfg.ssh.certificateAuthoritiesFile != null) {
+            GRADIENT_SSH_CERTIFICATE_AUTHORITIES_FILE = toString cfg.ssh.certificateAuthoritiesFile;
           } // lib.optionalAttrs (cfg.metrics.tokenFile != null) {
             GRADIENT_METRICS_TOKEN_FILE = "%d/gradient_metrics_token";
           } // serverOptions.environment cfg // lib.mapAttrs (_: environmentValue) cfg.environmentVariables;

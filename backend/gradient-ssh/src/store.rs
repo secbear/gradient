@@ -100,7 +100,11 @@ impl CacheStore {
     }
 
     async fn served_stored(&self, hash: &str) -> DaemonResult<Option<ServedPath>> {
-        served_path(&self.session.handles.db.web_db, &self.session.caches, hash)
+        let caches = self
+            .session
+            .readable_cache_ids_or_closed_error()
+            .map_err(err)?;
+        served_path(&self.session.handles.db.web_db, caches, hash)
             .await
             .map_err(err)
     }
@@ -204,7 +208,9 @@ impl DaemonStore for CacheStore {
                 .map_err(err)?;
             let served = served_hashes(
                 &self.session.handles.db.web_db,
-                &self.session.caches,
+                self.session
+                    .readable_cache_ids_or_closed_error()
+                    .map_err(err)?,
                 &hashes,
             )
             .await
@@ -581,6 +587,36 @@ mod tests {
                 .expect("info")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn access_recheck_database_error_closes_session_and_next_drv_query_does_not_read_cache_paths_or_reach_drv_trust_check_and_transaction_log_has_only_ssh_key_lookup()
+     {
+        let db = mock_db()
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
+            .into_connection();
+        let session = session_in(TestState::new().web_db(db.clone())).await;
+
+        assert!(
+            !crate::server::recheck_session_access_and_cancel_on_change_or_error(
+                &session,
+                &crate::auth::Credential::RegisteredKey("SHA256:known".to_owned()),
+            )
+            .await
+        );
+        assert!(session.closed.is_cancelled());
+
+        let (_server, mut client) = connect(session).await;
+        let drv = StorePath::from_base_path(&format!("{HASH}-hello.drv")).expect("path");
+        let paths: StorePathSet = [drv.clone()].into_iter().collect();
+        let valid = client.query_valid_paths(&paths, false).await;
+        assert!(valid.map_or(true, |valid| valid.is_empty()));
+        let info = client.query_path_info(&drv).await;
+        assert!(info.map_or(true, |info| info.is_none()));
+
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(format!("{log:?}").contains("user_ssh_key"), "{log:?}");
     }
 
     #[test]

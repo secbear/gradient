@@ -64,9 +64,13 @@ impl DrvSource for CacheDrvSource<'_> {
         let path = StorePath::parse_stored(drv_path)?;
         let hash = path.hash();
         let handles = &self.session.handles;
-        if gradient_db::cache_paths::served_path(&handles.db.web_db, &self.session.caches, hash)
-            .await?
-            .is_none()
+        if gradient_db::cache_paths::served_path(
+            &handles.db.web_db,
+            self.session.readable_cache_ids_or_closed_error()?,
+            hash,
+        )
+        .await?
+        .is_none()
         {
             return Ok(None);
         }

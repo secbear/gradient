@@ -16,6 +16,7 @@ use harmonia_store_path::{StoreDir, StorePath};
 use harmonia_store_path_info::NarHash;
 use harmonia_utils_hash::Sha256;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 struct DrvFile {
     path: StorePath,
@@ -52,7 +53,7 @@ fn drv_file(drv: &BasicDerivation) -> anyhow::Result<DrvFile> {
     })
 }
 
-pub async fn import(session: &Session, drv: &BasicDerivation) -> anyhow::Result<String> {
+pub async fn import(session: &Arc<Session>, drv: &BasicDerivation) -> anyhow::Result<String> {
     let (info, nar) = stored_drv(drv, &session.mapper)?;
     crate::ingest::import(session, &info, nar.as_slice()).await?;
     Ok(info.path.full())

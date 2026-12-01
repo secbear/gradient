@@ -40,7 +40,7 @@ pub struct Staged {
 }
 
 pub async fn import(
-    session: &Session,
+    session: &Arc<Session>,
     info: &StoredPathInfo,
     reader: impl AsyncRead + Unpin + Send,
 ) -> anyhow::Result<()> {
@@ -116,6 +116,37 @@ pub async fn stage(
 }
 
 pub async fn commit(
+    session: &Arc<Session>,
+    info: &StoredPathInfo,
+    pending: Pending,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        session.may(Permission::TriggerEvaluation),
+        "the SSH upload closed"
+    );
+    let owned_session = Arc::clone(session);
+    let info = info.clone();
+    // Once a storage write starts, its metadata commit outlives a cancelled caller.
+    session
+        .handles
+        .db
+        .shutdown
+        .spawn(async move {
+            anyhow::ensure!(
+                owned_session.may(Permission::TriggerEvaluation),
+                "the SSH upload closed"
+            );
+            let result = commit_staged(&owned_session, &info, pending).await;
+            if let Err(error) = &result {
+                tracing::error!(%error, path = %info.path, project = %owned_session.project.id,
+                "SSH upload commit failed");
+            }
+            result
+        })
+        .await?
+}
+
+async fn commit_staged(
     session: &Session,
     info: &StoredPathInfo,
     pending: Pending,
@@ -397,5 +428,98 @@ mod tests {
         }
 
         assert!(upload.is_empty(), "the NAR bytes are drained");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test holds a metadata table lock during upload commit"
+    )]
+    async fn an_in_flight_upload_commits_metadata_after_its_caller_and_session_close() {
+        use gradient_fixtures::shape::shape;
+        use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
+        use tokio_util::task::AbortOnDropHandle;
+        let evaluation = EvaluationId::now_v7();
+        let db = shape().evaluation(evaluation).into_database().await;
+        let evaluation = db.find::<EEvaluation>(evaluation).await.unwrap();
+        let task = db.find::<ETask>(evaluation.task.unwrap()).await.unwrap();
+        let project = db.find::<EProject>(task.project).await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let base_dir = directory.path().to_path_buf();
+        let graph = gradient_graph::Graph::new();
+        let state = TestState::new()
+            .web_db(db.connection())
+            .worker_db(db.connection())
+            .graph(Arc::clone(&graph))
+            .config(move |cfg| cfg.server.base_dir = base_dir)
+            .build();
+        let writer = graph.spawn(state.db(), None, None).await.unwrap();
+        let session = Arc::new(
+            Session::open(
+                SshHandles::for_tests(&state),
+                gradient_fixtures::rows::user(),
+                project,
+                mask_from(&[Permission::TriggerEvaluation]),
+                vec![],
+            )
+            .await
+            .unwrap(),
+        );
+        let nar = gradient_util::nar::single_file_nar(b"stored input", false);
+        let stored = info(&nar);
+        let pending = stage(&session, &stored, nar.as_slice()).await.unwrap();
+        let connection = db.connection();
+        let lock = connection.begin().await.unwrap();
+        lock.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "LOCK TABLE cached_path IN SHARE MODE".to_owned(),
+        ))
+        .await
+        .unwrap();
+        let uploading_session = Arc::clone(&session);
+        let uploading_info = stored.clone();
+        let caller = AbortOnDropHandle::new(
+            state
+                .shutdown
+                .spawn(async move { commit(&uploading_session, &uploading_info, pending).await }),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.nar_storage.exists(stored.path.hash()).await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("upload did not reach storage");
+        assert!(
+            stored_path(&connection, stored.path.hash())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(caller);
+        session.closed.cancel();
+        lock.rollback().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.shutdown.pending() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("upload commit retained its task");
+        assert!(
+            stored_path(&connection, stored.path.hash())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        writer.stop_and_wait(None, None).await.unwrap();
+        assert!(
+            state
+                .shutdown
+                .cancel_and_drain(Duration::from_secs(2))
+                .await
+        );
+        drop((session, writer, state, graph, connection));
+        db.finish().await;
     }
 }

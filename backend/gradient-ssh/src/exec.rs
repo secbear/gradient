@@ -173,7 +173,7 @@ async fn print_log(output: &Output, session: &Session, path: &str) -> u32 {
 
 async fn realise(
     output: &Output,
-    session: &Session,
+    session: &Arc<Session>,
     roots: &Roots,
     derivations: &[String],
     add_root: Option<String>,

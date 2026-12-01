@@ -16,6 +16,7 @@ use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_graph::{RecordBatch, Transition};
 use gradient_types::permissions::Permission;
 use gradient_types::*;
+use gradient_util::shutdown::CancellationToken;
 use gradient_wire::types::DiscoveredDerivation;
 use harmonia_protocol::log::LogMessage;
 use sea_orm::{
@@ -24,10 +25,16 @@ use sea_orm::{
 };
 use std::collections::HashSet;
 use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncReadExt as _;
 
 const CONCURRENT_READS: usize = 32;
 const RECORD_BATCH_SIZE: usize = 50;
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+const SETTLEMENT_ATTEMPTS: usize = 3;
+const SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+const SETTLEMENT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 static EVALUATION_LOOKUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -146,22 +153,27 @@ pub struct Started {
     pub requested: Vec<(String, Derivation)>,
 }
 
-pub async fn start(session: &Session, drv_paths: &[String]) -> anyhow::Result<Started> {
+pub async fn start(session: &Arc<Session>, drv_paths: &[String]) -> anyhow::Result<Started> {
     anyhow::ensure!(
         session.may(Permission::TriggerEvaluation),
         "building in {} needs TriggerEvaluation",
         session.project.name
     );
 
-    let closure = closure(&CacheDrvSource { session }, drv_paths).await?;
-    let evaluation = add_to_user_evaluation(session, &closure, drv_paths).await?;
-
+    let source = CacheDrvSource { session };
+    let closure = tokio::select! {
+        biased;
+        () = session.closed.cancelled() => anyhow::bail!("the SSH build request closed"),
+        result = closure(&source, drv_paths) => result?,
+    };
+    let (evaluation, closure) = admit(session, closure, drv_paths).await?;
     let requested: HashSet<&str> = drv_paths.iter().map(String::as_str).collect();
     let paths = closure.iter().map(|(path, _)| path.clone()).collect();
     let requested_drvs = closure
         .into_iter()
         .filter(|(path, _)| requested.contains(path.as_str()))
         .collect();
+
     Ok(Started {
         evaluation,
         closure: paths,
@@ -169,20 +181,50 @@ pub async fn start(session: &Session, drv_paths: &[String]) -> anyhow::Result<St
     })
 }
 
+async fn admit(
+    session: &Arc<Session>,
+    closure: Vec<(String, Derivation)>,
+    drv_paths: &[String],
+) -> anyhow::Result<(EvaluationId, Vec<(String, Derivation)>)> {
+    let cancelled = session.closed.child_token();
+    let _cancel_on_drop = cancelled.clone().drop_guard();
+    let owned_session = Arc::clone(session);
+    let request_closed = cancelled.clone();
+    let drv_paths = drv_paths.to_vec();
+    // A cancelled caller stops further admission, but an in-flight write must settle.
+    let admission = session.handles.db.shutdown.spawn(async move {
+        let result = add_to_user_evaluation(
+            &owned_session, &closure, &drv_paths, &request_closed,
+        ).await;
+        if let Err(error) = &result
+            && !request_closed.is_cancelled()
+        {
+            tracing::error!(%error, project = %owned_session.project.id, user = %owned_session.user.id,
+                "SSH build admission failed");
+        }
+        let evaluation = result?;
+        Ok::<_, anyhow::Error>((evaluation, closure))
+    });
+    let admitted = admission.await??;
+    check_submission_open(&cancelled)?;
+    Ok(admitted)
+}
+
 async fn add_to_user_evaluation(
     session: &Session,
     closure: &[(String, Derivation)],
     drv_paths: &[String],
+    cancelled: &CancellationToken,
 ) -> anyhow::Result<EvaluationId> {
-    let target = evaluation_for(session, drv_paths).await?;
+    let target = evaluation_for(session, drv_paths, cancelled).await?;
     let evaluation = target.evaluation;
-    if let Added::Yes = add(session, target, closure, drv_paths).await? {
+    if let Added::Yes = add(session, target, closure, drv_paths, cancelled).await? {
         return Ok(evaluation);
     }
 
-    let target = evaluation_for(session, drv_paths).await?;
+    let target = evaluation_for(session, drv_paths, cancelled).await?;
     let evaluation = target.evaluation;
-    match add(session, target, closure, drv_paths).await? {
+    match add(session, target, closure, drv_paths, cancelled).await? {
         Added::Yes => Ok(evaluation),
         Added::EvaluationEnded => {
             anyhow::bail!("evaluation {evaluation} ended before the builds were added")
@@ -190,23 +232,35 @@ async fn add_to_user_evaluation(
     }
 }
 
-async fn evaluation_for(session: &Session, drv_paths: &[String]) -> anyhow::Result<Target> {
-    let _lookup = EVALUATION_LOOKUP.lock().await;
+async fn evaluation_for(
+    session: &Session,
+    drv_paths: &[String],
+    cancelled: &CancellationToken,
+) -> anyhow::Result<Target> {
+    let deadline = tokio::time::Instant::now() + ADMISSION_TIMEOUT;
+    let _lookup = admission_step(cancelled, deadline, EVALUATION_LOOKUP.lock()).await?;
     let handles = &session.handles;
-    let task = ensure_build_request_task(
-        &handles.db.web_db,
-        session.project.id,
-        session.user.id,
-        handles.db.config.eval.default_keep_evaluations(),
+    let task = admission_step(
+        cancelled,
+        deadline,
+        ensure_build_request_task(
+            &handles.db.web_db,
+            session.project.id,
+            session.user.id,
+            handles.db.config.eval.default_keep_evaluations(),
+        ),
     )
-    .await?;
+    .await??;
 
-    let running = running_evaluation(task.id, session.user.id)
-        .one(&handles.db.web_db)
-        .await?;
+    let running = admission_step(cancelled, deadline, async {
+        running_evaluation(task.id, session.user.id)
+            .one(&handles.db.web_db)
+            .await
+    })
+    .await??;
     let evaluation = match running {
         Some(running) => running.id,
-        None => create_evaluation(session, task.id, drv_paths).await?,
+        None => create_evaluation(session, task.id, drv_paths, cancelled, deadline).await?,
     };
 
     Ok(Target {
@@ -214,6 +268,20 @@ async fn evaluation_for(session: &Session, drv_paths: &[String]) -> anyhow::Resu
         evaluation,
         hold: handles.db.memory.held_evaluations.hold(evaluation).await,
     })
+}
+
+async fn admission_step<F: Future>(
+    cancelled: &CancellationToken,
+    deadline: tokio::time::Instant,
+    operation: F,
+) -> anyhow::Result<F::Output> {
+    tokio::select! {
+        biased;
+        () = cancelled.cancelled() => anyhow::bail!("the SSH build request closed"),
+        result = tokio::time::timeout_at(deadline, operation) => {
+            result.map_err(|error| anyhow::Error::from(error).context("SSH build admission timed out"))
+        }
+    }
 }
 
 fn running_evaluation(task: TaskId, user: UserId) -> Select<EEvaluation> {
@@ -229,11 +297,14 @@ async fn create_evaluation(
     session: &Session,
     task: TaskId,
     drv_paths: &[String],
+    cancelled: &CancellationToken,
+    deadline: tokio::time::Instant,
 ) -> anyhow::Result<EvaluationId> {
     let handles = &session.handles;
 
+    let evaluation_id = EvaluationId::now_v7();
     let names: Vec<String> = drv_paths.iter().map(|p| drv_name(p)).collect();
-    let tx = handles.db.web_db.inner().begin().await?;
+    let tx = admission_step(cancelled, deadline, handles.db.web_db.inner().begin()).await??;
     let commit = MCommit {
         id: CommitId::now_v7(),
         message: format!("SSH build of {}", names.join(" ")),
@@ -241,13 +312,12 @@ async fn create_evaluation(
         author: Some(session.user.id),
         author_name: session.user.name.clone(),
     }
-    .into_active_model()
-    .insert(&tx)
-    .await?;
+    .into_active_model();
+    let commit = admission_step(cancelled, deadline, commit.insert(&tx)).await??;
 
     let created = now();
     let evaluation = MEvaluation {
-        id: EvaluationId::now_v7(),
+        id: evaluation_id,
         task: Some(task),
         repository: "ssh".into(),
         commit: commit.id,
@@ -262,12 +332,51 @@ async fn create_evaluation(
         eval_drv_started_at: Some(created),
         ..Default::default()
     }
-    .into_active_model()
-    .insert(&tx)
-    .await?;
-    tx.commit().await?;
+    .into_active_model();
+    let evaluation = admission_step(cancelled, deadline, evaluation.insert(&tx)).await??;
+    check_submission_open(cancelled)?;
+    anyhow::ensure!(
+        tokio::time::Instant::now() < deadline,
+        "SSH build admission timed out"
+    );
+    committed_evaluation(session, evaluation.id, tx.commit().await).await
+}
 
-    Ok(evaluation.id)
+async fn committed_evaluation(
+    session: &Session,
+    evaluation_id: EvaluationId,
+    committed: Result<(), sea_orm::DbErr>,
+) -> anyhow::Result<EvaluationId> {
+    if let Err(error) = committed {
+        let handles = &session.handles;
+        // A lost commit acknowledgement is not proof that PostgreSQL rolled back.
+        let recovered = finish_admission(evaluation_id, || async {
+            anyhow::ensure!(
+                by_id::<EEvaluation, _>(&handles.db.web_db, evaluation_id)
+                    .await?
+                    .is_some(),
+                "the evaluation commit outcome is not confirmed"
+            );
+            handles
+                .graph
+                .transition(Transition::EvalStreamCompleted {
+                    evaluation: evaluation_id,
+                })
+                .await?;
+            Ok(())
+        })
+        .await;
+        let error =
+            anyhow::Error::from(error).context(format!("commit SSH evaluation {evaluation_id}"));
+        return Err(match recovered {
+            Ok(()) => error,
+            Err(recovery) => error.context(format!(
+                "evaluation settlement is unconfirmed: {recovery:#}"
+            )),
+        });
+    }
+
+    Ok(evaluation_id)
 }
 
 async fn add(
@@ -275,6 +384,7 @@ async fn add(
     target: Target,
     closure: &[(String, Derivation)],
     drv_paths: &[String],
+    cancelled: &CancellationToken,
 ) -> anyhow::Result<Added> {
     let Target {
         task,
@@ -282,20 +392,68 @@ async fn add(
         hold,
         ..
     } = target;
-    let mut added = add_batches(session, task, evaluation, closure, drv_paths).await;
-    if matches!(added, Ok(Added::Yes)) && ended(session, evaluation).await? {
-        added = Ok(Added::EvaluationEnded);
+    let mut added = add_batches(session, task, evaluation, closure, drv_paths, cancelled).await;
+    if matches!(added, Ok(Added::Yes)) {
+        added = match ended(session, evaluation).await {
+            Ok(true) => Ok(Added::EvaluationEnded),
+            Ok(false) => added,
+            Err(error) => Err(error),
+        };
     }
     drop(hold);
 
     if !matches!(added, Ok(Added::EvaluationEnded)) {
-        session
-            .handles
-            .graph
-            .transition(Transition::EvalStreamCompleted { evaluation })
-            .await?;
+        finish_admission(evaluation, || async {
+            session
+                .handles
+                .graph
+                .transition(Transition::EvalStreamCompleted { evaluation })
+                .await?;
+            Ok(())
+        })
+        .await?;
     }
     added
+}
+
+async fn finish_admission<F, Complete>(
+    evaluation: EvaluationId,
+    mut complete: Complete,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>>,
+    Complete: FnMut() -> F,
+{
+    let mut attempt = 0;
+    let deadline = tokio::time::Instant::now() + SETTLEMENT_TIMEOUT;
+    loop {
+        attempt += 1;
+        let result = match tokio::time::timeout_at(deadline, complete()).await {
+            Ok(result) => result,
+            Err(error) => Err(error.into()),
+        };
+        let unconfirmed = |error: anyhow::Error| {
+            tracing::error!(%evaluation, %error, attempt, "SSH evaluation settlement outcome is unconfirmed");
+            error.context(format!("settle SSH evaluation {evaluation}"))
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt == SETTLEMENT_ATTEMPTS || tokio::time::Instant::now() >= deadline =>
+            {
+                return Err(unconfirmed(error));
+            }
+            Err(error) => {
+                tracing::warn!(%evaluation, %error, attempt, "retrying SSH evaluation settlement");
+                if tokio::time::timeout_at(deadline, tokio::time::sleep(SETTLEMENT_RETRY_DELAY))
+                    .await
+                    .is_err()
+                {
+                    return Err(unconfirmed(error));
+                }
+            }
+        }
+    }
 }
 
 async fn ended(session: &Session, evaluation: EvaluationId) -> anyhow::Result<bool> {
@@ -312,10 +470,12 @@ async fn add_batches(
     evaluation: EvaluationId,
     closure: &[(String, Derivation)],
     drv_paths: &[String],
+    cancelled: &CancellationToken,
 ) -> anyhow::Result<Added> {
     let handles = &session.handles;
     let derivations = discovered(closure, drv_paths)?;
     for batch in derivations.chunks(RECORD_BATCH_SIZE) {
+        check_submission_open(cancelled)?;
         let report = handles
             .graph
             .record(RecordBatch {
@@ -333,6 +493,11 @@ async fn add_batches(
     }
 
     Ok(Added::Yes)
+}
+
+fn check_submission_open(cancelled: &CancellationToken) -> anyhow::Result<()> {
+    anyhow::ensure!(!cancelled.is_cancelled(), "the SSH build request closed");
+    Ok(())
 }
 
 fn discovered(
@@ -363,7 +528,7 @@ fn entry_point_name(base: &str) -> String {
 }
 
 pub async fn run(
-    session: &Session,
+    session: &Arc<Session>,
     drv_paths: &[String],
     log: impl Fn(LogMessage) + Send + Sync,
 ) -> anyhow::Result<BuildOutcome> {
@@ -470,16 +635,347 @@ mod tests {
         assert!(db.into_transaction_log().is_empty());
     }
 
-    async fn session(db: sea_orm::DatabaseConnection) -> Session {
-        Session::open(
-            SshHandles::for_tests(&TestState::new().web_db(db).build()),
-            gradient_fixtures::rows::user(),
-            gradient_fixtures::rows::project(),
-            0,
-            vec![],
-        )
+    #[tokio::test]
+    async fn abandoned_or_revoked_admission_stops_while_waiting_for_the_lookup_lock() {
+        use std::time::Duration;
+        for revoke_session in [false, true] {
+            let held = EVALUATION_LOOKUP.lock().await;
+            let db = empty_db();
+            let session = session(db.clone()).await;
+            let state = session.handles.db.shutdown.clone();
+            let roots = [path("a")];
+            let mut request = Box::pin(admit(&session, vec![(path("a"), drv(&[]))], &roots));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut request)
+                    .await
+                    .is_err()
+            );
+            if revoke_session {
+                session.closed.cancel();
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), &mut request)
+                        .await
+                        .unwrap()
+                        .is_err()
+                );
+            } else {
+                drop(request);
+                assert!(!session.closed.is_cancelled());
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while state.pending() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancelled admission retained its task");
+            drop(held);
+            assert!(db.into_transaction_log().is_empty());
+            assert!(state.cancel_and_drain(Duration::from_secs(2)).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_admission_settles_its_evaluation_without_finishing_another_request() {
+        use gradient_fixtures::shape::shape;
+        for another_request in [false, true] {
+            let evaluation = EvaluationId::now_v7();
+            let db = shape().evaluation(evaluation).into_database().await;
+            let row = db.find::<EEvaluation>(evaluation).await.unwrap();
+            let task = db.find::<ETask>(row.task.unwrap()).await.unwrap();
+            let project = db.find::<EProject>(task.project).await.unwrap();
+            let graph = gradient_graph::Graph::new();
+            let state = TestState::new()
+                .web_db(db.connection())
+                .worker_db(db.connection())
+                .graph(Arc::clone(&graph))
+                .build();
+            let writer = graph.spawn(state.db(), None, None).await.unwrap();
+            let session = Arc::new(
+                Session::open(
+                    SshHandles::for_tests(&state),
+                    gradient_fixtures::rows::user(),
+                    project,
+                    0,
+                    vec![],
+                )
+                .await
+                .unwrap(),
+            );
+            let other_hold = if another_request {
+                Some(state.memory.db.held_evaluations.hold(evaluation).await)
+            } else {
+                None
+            };
+            let target = Target {
+                task: task.id,
+                evaluation,
+                hold: state.memory.db.held_evaluations.hold(evaluation).await,
+            };
+            let cancelled = session.closed.child_token();
+            cancelled.cancel();
+            let result = add(
+                &session,
+                target,
+                &[(path("a"), drv(&[]))],
+                &[path("a")],
+                &cancelled,
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(db.rows::<EDerivation>().await.is_empty());
+            assert_eq!(
+                state.memory.db.held_evaluations.holds(evaluation).await,
+                another_request
+            );
+            let expected = if another_request {
+                EvaluationStatus::Building
+            } else {
+                EvaluationStatus::Completed
+            };
+            assert_eq!(
+                db.find::<EEvaluation>(evaluation).await.unwrap().status,
+                expected
+            );
+            drop(other_hold);
+            graph
+                .transition(Transition::EvalStreamCompleted { evaluation })
+                .await
+                .unwrap();
+            assert_eq!(
+                db.find::<EEvaluation>(evaluation).await.unwrap().status,
+                EvaluationStatus::Completed
+            );
+            writer.stop_and_wait(None, None).await.unwrap();
+            assert!(
+                state
+                    .shutdown
+                    .cancel_and_drain(std::time::Duration::from_secs(2))
+                    .await
+            );
+            drop((session, writer, state, graph));
+            db.finish().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_retries_survive_a_lost_caller_and_exhausted_deadlines_report_the_evaluation()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::oneshot;
+        let shutdown = gradient_util::shutdown::Shutdown::new();
+        let evaluation = EvaluationId::now_v7();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let called = Arc::clone(&attempts);
+        let (result, received) = oneshot::channel();
+        let task = shutdown.spawn(async move {
+            let settled = finish_admission(evaluation, || {
+                let attempt = called.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    anyhow::ensure!(attempt > 0, "database temporarily unavailable");
+                    Ok(())
+                }
+            })
+            .await;
+            result.send(settled).unwrap();
+        });
+        drop(task);
+        assert!(received.await.unwrap().is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(shutdown.cancel_and_drain(Duration::from_secs(2)).await);
+
+        for stalled in [false, true] {
+            let called = AtomicUsize::new(0);
+            let started = tokio::time::Instant::now();
+            let error = finish_admission(evaluation, || {
+                called.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if stalled {
+                        std::future::pending::<anyhow::Result<()>>().await
+                    } else {
+                        anyhow::bail!("database unavailable")
+                    }
+                }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                called.load(Ordering::SeqCst),
+                if stalled { 1 } else { SETTLEMENT_ATTEMPTS }
+            );
+            assert!(error.to_string().contains(&evaluation.to_string()));
+            if stalled {
+                assert_eq!(started.elapsed(), SETTLEMENT_TIMEOUT);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_commit_reconciliation_only_checks_the_generated_evaluation_id() {
+        use gradient_fixtures::shape::shape;
+        use sea_orm::sea_query::Expr;
+        for committed_row_exists in [false, true] {
+            let evaluation = EvaluationId::now_v7();
+            let other = EvaluationId::now_v7();
+            let db = shape()
+                .evaluation(evaluation)
+                .evaluation(other)
+                .into_database()
+                .await;
+            let row = db.find::<EEvaluation>(evaluation).await.unwrap();
+            let task = db.find::<ETask>(row.task.unwrap()).await.unwrap();
+            EEvaluation::update_many()
+                .col_expr(CEvaluation::Concurrent, Expr::value(true))
+                .col_expr(CEvaluation::Kind, Expr::value(EvaluationKind::Ssh))
+                .filter(CEvaluation::Id.is_in([evaluation, other]))
+                .exec(&db.connection())
+                .await
+                .unwrap();
+            EEvaluation::update_many()
+                .col_expr(CEvaluation::Task, Expr::value(Some(task.id)))
+                .filter(CEvaluation::Id.eq(other))
+                .exec(&db.connection())
+                .await
+                .unwrap();
+            let project = db.find::<EProject>(task.project).await.unwrap();
+            let graph = gradient_graph::Graph::new();
+            let state = TestState::new()
+                .web_db(db.connection())
+                .worker_db(db.connection())
+                .graph(Arc::clone(&graph))
+                .build();
+            let writer = graph.spawn(state.db(), None, None).await.unwrap();
+            let session = Arc::new(
+                Session::open(
+                    SshHandles::for_tests(&state),
+                    gradient_fixtures::rows::user(),
+                    project,
+                    0,
+                    vec![],
+                )
+                .await
+                .unwrap(),
+            );
+            let generated = if committed_row_exists {
+                evaluation
+            } else {
+                EvaluationId::now_v7()
+            };
+            let error = committed_evaluation(
+                &session,
+                generated,
+                Err(sea_orm::DbErr::Custom("commit acknowledgement lost".into())),
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("commit acknowledgement lost"));
+            assert!(format!("{error:#}").contains(&generated.to_string()));
+            assert_eq!(
+                db.find::<EEvaluation>(other).await.unwrap().status,
+                EvaluationStatus::EvaluatingDerivation
+            );
+            if committed_row_exists {
+                assert_eq!(
+                    db.find::<EEvaluation>(evaluation).await.unwrap().status,
+                    EvaluationStatus::Completed
+                );
+            } else {
+                assert!(db.find::<EEvaluation>(generated).await.is_none());
+                assert_eq!(
+                    db.find::<EEvaluation>(evaluation).await.unwrap().status,
+                    EvaluationStatus::EvaluatingDerivation
+                );
+            }
+            writer.stop_and_wait(None, None).await.unwrap();
+            assert!(
+                state
+                    .shutdown
+                    .cancel_and_drain(Duration::from_secs(2))
+                    .await
+            );
+            drop((session, writer, state, graph));
+            db.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test blocks task lookup while admission owns its mutex"
+    )]
+    async fn a_cancelled_database_lookup_releases_admission_without_waiting_for_the_query() {
+        use gradient_fixtures::shape::shape;
+        use sea_orm::{ConnectionTrait, Statement};
+        let evaluation = EvaluationId::now_v7();
+        let db = shape().evaluation(evaluation).into_database().await;
+        let row = db.find::<EEvaluation>(evaluation).await.unwrap();
+        let task = db.find::<ETask>(row.task.unwrap()).await.unwrap();
+        let project = db.find::<EProject>(task.project).await.unwrap();
+        let state = TestState::new()
+            .web_db(db.connection())
+            .worker_db(db.connection())
+            .build();
+        let session = Arc::new(
+            Session::open(
+                SshHandles::for_tests(&state),
+                gradient_fixtures::rows::user(),
+                project,
+                0,
+                vec![],
+            )
+            .await
+            .unwrap(),
+        );
+        let connection = db.connection();
+        let lock = connection.begin().await.unwrap();
+        lock.execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "LOCK TABLE task IN ACCESS EXCLUSIVE MODE".to_owned(),
+        ))
         .await
-        .unwrap()
+        .unwrap();
+        let roots = [path("a")];
+        let mut request = Box::pin(admit(&session, vec![(path("a"), drv(&[]))], &roots));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut request)
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while db.texts("SELECT pid::text FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("admission did not reach the blocked lookup");
+        drop(request);
+        let released = tokio::time::timeout(Duration::from_secs(2), EVALUATION_LOOKUP.lock())
+            .await
+            .expect("cancelled lookup retained the admission mutex");
+        drop(released);
+        assert!(!session.closed.is_cancelled());
+        lock.rollback().await.unwrap();
+        assert_eq!(db.rows::<EEvaluation>().await.len(), 1);
+        assert!(
+            state
+                .shutdown
+                .cancel_and_drain(Duration::from_secs(2))
+                .await
+        );
+        drop((session, state, connection));
+        db.finish().await;
+    }
+
+    async fn session(db: sea_orm::DatabaseConnection) -> Arc<Session> {
+        Arc::new(
+            Session::open(
+                SshHandles::for_tests(&TestState::new().web_db(db).build()),
+                gradient_fixtures::rows::user(),
+                gradient_fixtures::rows::project(),
+                0,
+                vec![],
+            )
+            .await
+            .unwrap(),
+        )
     }
 
     fn build_request_task() -> MTask {
@@ -520,7 +1016,7 @@ mod tests {
             .into_connection();
         let session = session(db).await;
 
-        let target = evaluation_for(&session, &[path("a")])
+        let target = evaluation_for(&session, &[path("a")], &session.closed)
             .await
             .expect("target");
 
@@ -558,7 +1054,7 @@ mod tests {
             .into_connection();
         let session = session(db).await;
 
-        let target = evaluation_for(&session, &[path("a")])
+        let target = evaluation_for(&session, &[path("a")], &session.closed)
             .await
             .expect("target");
 

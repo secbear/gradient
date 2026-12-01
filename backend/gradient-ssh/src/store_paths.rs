@@ -52,6 +52,7 @@ pub fn stored_derivation(
     Ok(drv)
 }
 
+#[derive(Clone)]
 pub struct StoredPathInfo {
     pub path: StorePath,
     pub original: ClientPath,

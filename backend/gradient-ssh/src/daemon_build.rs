@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio_util::task::AbortOnDropHandle;
 
 fn streamed<T, W, F>(
     session: Arc<Session>,
@@ -38,7 +39,14 @@ where
     let log = Box::new(move |message: LogMessage| {
         let _ = tx.send(message);
     });
-    let task = shutdown.spawn(work(session, log));
+    let closed = session.closed.clone();
+    let task = AbortOnDropHandle::new(shutdown.spawn(async move {
+        tokio::select! {
+            biased;
+            () = closed.cancelled() => Err(err("the SSH connection closed")),
+            result = work(session, log) => result,
+        }
+    }));
 
     let logs = async_stream::stream! {
         while let Some(msg) = rx.recv().await {
@@ -219,4 +227,69 @@ fn already_valid() -> BuildResultInner {
         status: SuccessStatus::AlreadyValid,
         built_outputs: BTreeMap::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SshHandles;
+    use gradient_test_support::state::TestState;
+    use gradient_util::shutdown::CancellationToken;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn dropping_a_request_or_closing_its_session_stops_the_streamed_work() {
+        for close_session in [false, true] {
+            let state = TestState::new().build();
+            let session = Arc::new(
+                Session::open(
+                    SshHandles::for_tests(&state),
+                    gradient_fixtures::rows::user(),
+                    gradient_fixtures::rows::project(),
+                    0,
+                    vec![],
+                )
+                .await
+                .unwrap(),
+            );
+            let finished = CancellationToken::new();
+            let cancelled_work = finished.clone();
+            let (started, entered) = oneshot::channel();
+            let mut request = Box::pin(streamed(
+                Arc::clone(&session),
+                move |_session, log| async move {
+                    let _finished = cancelled_work.drop_guard();
+                    started.send(()).unwrap();
+                    log(LogMessage::message("started"));
+                    std::future::pending::<DaemonResult<()>>().await
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(2), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            if close_session {
+                session.closed.cancel();
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), &mut request)
+                        .await
+                        .unwrap()
+                        .is_err()
+                );
+            } else {
+                drop(request);
+                assert!(!session.closed.is_cancelled());
+            }
+            tokio::time::timeout(Duration::from_secs(2), finished.cancelled())
+                .await
+                .unwrap();
+            assert!(
+                state
+                    .shutdown
+                    .cancel_and_drain(Duration::from_secs(2))
+                    .await
+            );
+        }
+    }
 }

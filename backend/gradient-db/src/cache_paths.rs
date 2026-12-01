@@ -88,10 +88,7 @@ pub async fn project_write_caches<C: ConnectionTrait>(
 ) -> Result<Vec<CacheId>, DbErr> {
     let subscribed: Vec<CacheId> = EProjectCache::find()
         .filter(CProjectCache::Project.eq(project))
-        .filter(CProjectCache::Mode.is_in([
-            CacheSubscriptionMode::ReadWrite,
-            CacheSubscriptionMode::WriteOnly,
-        ]))
+        .filter(CProjectCache::Mode.is_in(CacheSubscriptionMode::WRITABLE))
         .all(db)
         .await?
         .into_iter()

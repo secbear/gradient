@@ -535,13 +535,7 @@ async fn target_signers(
         SignTargets::None => Vec::new(),
         SignTargets::Cache(id) => ECache::find_by_id(id).one(db).await?.into_iter().collect(),
         SignTargets::ProjectCaches(project) => {
-            let ids: Vec<CacheId> = EProjectCache::find()
-                .filter(CProjectCache::Project.eq(project))
-                .all(db)
-                .await?
-                .into_iter()
-                .map(|pc| pc.cache)
-                .collect();
+            let ids = gradient_db::cache_paths::project_write_caches(db, project).await?;
             ECache::find().filter(CCache::Id.is_in(ids)).all(db).await?
         }
     };

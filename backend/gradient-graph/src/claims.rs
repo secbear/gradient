@@ -7,12 +7,14 @@
 use anyhow::Context as _;
 use gradient_db::DbContext;
 use gradient_entity::StorePath;
+use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_sources::CacheSigner;
 use gradient_types::ids::{CacheId, CachedPathId, CachedPathSignatureId};
 use gradient_types::*;
 use gradient_util::nix_hash::normalize_nar_hash;
 use sea_orm::{
-    ColumnTrait, EntityTrait, FromQueryResult, IntoActiveModel, QueryFilter, Statement, Value,
+    ActiveEnum, ColumnTrait, EntityTrait, FromQueryResult, IntoActiveModel, QueryFilter, Statement,
+    Value,
 };
 use std::collections::HashMap;
 
@@ -39,6 +41,9 @@ fn claims_of_paths_sql() -> String {
 }
 
 fn claims_sql(jobs: &str) -> String {
+    let writable_modes = CacheSubscriptionMode::WRITABLE
+        .map(|mode| mode.into_value().to_string())
+        .join(", ");
     format!(
         r#"
 WITH RECURSIVE claim(hash, cache) AS (
@@ -48,7 +53,7 @@ WITH RECURSIVE claim(hash, cache) AS (
     JOIN evaluation e           ON e.id = bj.evaluation
     JOIN task t                 ON t.id = e.task
     JOIN project_cache pc       ON pc.project = t.project
-    WHERE {jobs} AND t.sign_cache
+    WHERE {jobs} AND t.sign_cache AND pc.mode IN ({writable_modes})
     UNION
     SELECT split_part(regexp_replace(r.token, '^/nix/store/', ''), '-', 1), claim.cache
     FROM claim
@@ -64,7 +69,7 @@ SELECT cp.id AS cached_path, cp.hash, cp.package, cp.nar_hash, cp.nar_size, cp."
 FROM claim
 JOIN cached_path cp ON cp.hash = claim.hash
 JOIN cache c        ON c.id = claim.cache
-WHERE cp.file_hash IS NOT NULL AND c.private_key <> ''
+WHERE cp.file_hash IS NOT NULL AND c.active AND c.private_key <> ''
   AND NOT EXISTS (
       SELECT 1 FROM cached_path_signature s
       WHERE s.cached_path = cp.id AND s.cache = claim.cache AND s.signature IS NOT NULL)

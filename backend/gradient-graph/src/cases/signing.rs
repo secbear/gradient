@@ -10,7 +10,11 @@ use gradient_entity::RotatedHashMapping;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::cached_path_signature;
 use gradient_entity::ids::{CacheId, EvaluationId};
+use gradient_entity::project_cache::CacheSubscriptionMode;
+use gradient_entity::{cache, project_cache};
 use gradient_fixtures::shape::shape;
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use super::{
     A, A_OUT, A2, A2_OUT, B, B_OUT, Case, SOURCE, X_OUT, Y_OUT, batch, chain, drv, nar, with_attr,
@@ -96,6 +100,87 @@ async fn k01_a_keyed_project_cache_gets_a_signed_row_and_an_unkeyed_cache_a_null
     assert_eq!(rows, 2, "after 1: 2 signature rows of B_OUT");
     case.zero_drift("step 1").await;
     case.finish().await;
+}
+
+#[tokio::test]
+async fn k13_project_signing_and_claims_only_use_active_writable_subscriptions() {
+    use CacheSubscriptionMode::{ReadOnly, ReadWrite, WriteOnly};
+
+    for (mode, active, allowed) in [
+        (ReadOnly, true, false),
+        (ReadWrite, true, true),
+        (WriteOnly, true, true),
+        (ReadWrite, false, false),
+    ] {
+        let (evaluation, cache) = (EvaluationId::now_v7(), CacheId::now_v7());
+        let case = Case::start(chain(evaluation).into_cache(cache).keyed(Case::key())).await;
+        project_cache::Entity::update_many()
+            .col_expr(project_cache::Column::Mode, Expr::value(mode.clone()))
+            .filter(project_cache::Column::Cache.eq(cache))
+            .exec(&case.db.connection())
+            .await
+            .expect("the subscription mode changes");
+        cache::Entity::update_many()
+            .col_expr(cache::Column::Active, Expr::value(active))
+            .filter(cache::Column::Id.eq(cache))
+            .exec(&case.db.connection())
+            .await
+            .expect("the cache activity changes");
+
+        let commit = NarCommit {
+            targets: case.project_caches(evaluation).await,
+            ..nar(SOURCE, "source")
+        };
+        let committed = case.commit_nar(commit.clone()).await;
+        assert_eq!(
+            committed.signed,
+            if allowed { vec![cache] } else { Vec::new() },
+            "after 1: direct project signing for {mode:?}, active={active}"
+        );
+        if allowed {
+            signed_over(&case, SOURCE, cache, &commit, "after 1: direct signature").await;
+        } else {
+            no_row(&case, SOURCE, cache, "after 1: no disallowed target claim").await;
+        }
+        case.zero_drift("step 1").await;
+
+        let commit = commit_of_b(SignTargets::None);
+        case.commit_nar(commit.clone()).await;
+        walk_above_b(&case, evaluation, A2, A2_OUT, "pkg.a2").await;
+        if allowed {
+            signed_over(&case, B_OUT, cache, &commit, "after 2: automatic claim").await;
+        } else {
+            no_row(
+                &case,
+                B_OUT,
+                cache,
+                "after 2: no disallowed automatic claim",
+            )
+            .await;
+        }
+        case.zero_drift("step 2").await;
+
+        let explicit = NarCommit {
+            targets: SignTargets::Cache(cache),
+            ..nar(X_OUT, "x")
+        };
+        let committed = case.commit_nar(explicit.clone()).await;
+        assert_eq!(
+            committed.signed,
+            vec![cache],
+            "after 3: explicit cache target"
+        );
+        signed_over(
+            &case,
+            X_OUT,
+            cache,
+            &explicit,
+            "after 3: explicit signature",
+        )
+        .await;
+        case.zero_drift("step 3").await;
+        case.finish().await;
+    }
 }
 
 #[tokio::test]

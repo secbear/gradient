@@ -32,6 +32,10 @@ pub enum CacheSubscriptionMode {
     WriteOnly,
 }
 
+impl CacheSubscriptionMode {
+    pub const WRITABLE: [Self; 2] = [Self::ReadWrite, Self::WriteOnly];
+}
+
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "project_cache")]
 pub struct Model {

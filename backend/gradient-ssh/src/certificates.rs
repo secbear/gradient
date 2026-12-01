@@ -113,6 +113,13 @@ impl CertificateAuthorities {
         );
         ensure!(
             !matches!(
+                certificate.public_key().algorithm(),
+                ssh_key::Algorithm::SkEd25519 | ssh_key::Algorithm::SkEcdsaSha2NistP256
+            ),
+            "FIDO SSH certificates are unsupported until user-presence flags are enforced"
+        );
+        ensure!(
+            !matches!(
                 certificate.signature().algorithm(),
                 ssh_key::Algorithm::Rsa { hash: None }
             ),
@@ -305,6 +312,36 @@ mod tests {
             if principals.len() == 2 {
                 assert!(policy(other_user, &[]).identify(&certificate).is_err());
             }
+        }
+        let ecdsa = PrivateKey::random(
+            &mut rng,
+            Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP256,
+            },
+        )
+        .unwrap();
+        let ssh_key::public::EcdsaPublicKey::NistP256(point) =
+            ecdsa.public_key().key_data().ecdsa().unwrap()
+        else {
+            panic!("expected P-256 key")
+        };
+        for key in [
+            ssh_key::public::KeyData::from(ssh_key::public::SkEd25519::from(
+                *leaf.public_key().key_data().ed25519().unwrap(),
+            )),
+            ssh_key::public::KeyData::from(ssh_key::public::SkEcdsaSha2NistP256::from(*point)),
+        ] {
+            let mut builder =
+                Builder::new_with_random_nonce(&mut rng, key, now - 60, now + 300).unwrap();
+            builder.valid_principal("builder").unwrap();
+            let certificate = builder.sign(&issuer).unwrap();
+            assert!(
+                trusted
+                    .identify(&certificate)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("FIDO")
+            );
         }
     }
 

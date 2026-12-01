@@ -32,6 +32,8 @@ use russh::server::Server as _;
 use session::SshHandles;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::Ready;
+use tokio::io::unix::AsyncFd;
 use tokio::net::{TcpListener, TcpStream};
 
 const ROOTS_TTL: Duration = Duration::from_secs(3600);
@@ -98,8 +100,9 @@ fn accept_on(
 async fn run_connection(
     config: Arc<russh::server::Config>,
     socket: TcpStream,
-    handler: server::Connection,
+    mut handler: server::Connection,
 ) -> Result<(), russh::Error> {
+    handler.set_pending_channel_timeout(config.inactivity_timeout);
     if config.nodelay {
         socket.set_nodelay(true)?;
     }
@@ -107,26 +110,50 @@ async fn run_connection(
     let pending = handler.pending_channels();
     // Socket shutdown bypasses SSH channel backpressure when access is revoked.
     let disconnect = socket2::SockRef::from(&socket).try_clone()?;
+    // SAFETY: Socket owns the cloned descriptor; it stays open and is never replaced
+    // while registered. shutdown changes socket state without closing the descriptor.
+    let disconnect = unsafe { AsyncFd::register(disconnect) }.map_err(std::io::Error::from)?;
     let mut running = tokio::select! {
         biased;
         () = closed.cancelled() => {
             pending.lock().clear();
-            disconnect.shutdown(std::net::Shutdown::Both)?;
+            disconnect.get_ref().shutdown(std::net::Shutdown::Both)?;
             return Ok(());
+        },
+        result = wait_for_peer_disconnect(&disconnect) => {
+            closed.cancel();
+            pending.lock().clear();
+            disconnect.get_ref().shutdown(std::net::Shutdown::Both)?;
+            return result.map_err(Into::into);
         },
         result = russh::server::run_stream(config, socket, handler) => result?,
     };
-    tokio::select! {
+    let peer_closed = tokio::select! {
         biased;
-        () = closed.cancelled() => {
-            // Dropping unread receivers unblocks russh's channel sends before we join it.
-            pending.lock().clear();
-            let disconnected = disconnect.shutdown(std::net::Shutdown::Both);
-            let _ = running.await;
-            disconnected?;
-            Ok(())
+        () = closed.cancelled() => Ok(()),
+        result = wait_for_peer_disconnect(&disconnect) => {
+            closed.cancel();
+            result
         },
-        result = &mut running => result,
+        result = &mut running => return result,
+    };
+    // Dropping unread receivers unblocks russh's channel sends before we join it.
+    pending.lock().clear();
+    let disconnected = disconnect.get_ref().shutdown(std::net::Shutdown::Both);
+    let _ = running.await;
+    peer_closed?;
+    disconnected?;
+    Ok(())
+}
+
+async fn wait_for_peer_disconnect(socket: &AsyncFd<socket2::Socket>) -> std::io::Result<()> {
+    loop {
+        let mut readiness = socket.readable().await?;
+        if readiness.ready().is_read_closed() || readiness.ready().is_error() {
+            return Ok(());
+        }
+        // Only watch EOF; russh owns all reads, including buffered pre-exec stdin.
+        readiness.clear_ready_matching(Ready::READABLE);
     }
 }
 
@@ -159,14 +186,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoked_certificate_releases_a_session_blocked_on_unread_channel_data() {
+    async fn pending_stdin_is_preserved_and_revocation_or_peer_disconnect_releases_receivers() {
         use gradient_fixtures::{mock::mock_db, rows};
         use gradient_types::events::audit::{Action, Audited};
         use gradient_types::{MProjectAccess, MRole};
         use ssh_key::certificate::Builder;
 
-        for starts_daemon in [false, true] {
-            timeout(Duration::from_secs(5), async {
+        for (starts_daemon, peer_leaves, read_pending, advance_setup_deadline) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+            (true, false, false, true),
+        ] {
+            let limit = Duration::from_secs(if advance_setup_deadline { 40 } else { 5 });
+            timeout(limit, async {
             let mut rng = rand::rng();
             let issuer = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
             let leaf = Arc::new(PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap());
@@ -178,13 +213,16 @@ mod tests {
             let project = rows::project();
             let role = MRole { permission: i64::MAX, ..Default::default() };
             let access = MProjectAccess { project: project.id, user: user.id, role: role.id };
-            let db = mock_db()
-                .append_query_results([vec![user.clone()]])
-                .append_query_results([vec![project.clone()]])
-                .append_query_results([vec![access]])
-                .append_query_results([vec![role]])
-                .append_query_results([Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new()])
-                .into_connection();
+            let mut db = mock_db();
+            for _ in 0..2 {
+                db = db
+                    .append_query_results([vec![user.clone()]])
+                    .append_query_results([vec![project.clone()]])
+                    .append_query_results([vec![access.clone()]])
+                    .append_query_results([vec![role.clone()]])
+                    .append_query_results([Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new()]);
+            }
+            let db = db.into_connection();
             let policy = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(policy.path(), format!(
                 r#"{{"authorities":[{{"public_key":{key},"bindings":[{{"principals":["builder"],"user_id":{user}}}]}}]}}"#,
@@ -198,8 +236,12 @@ mod tests {
             let known_host = KnownHost(host_key.public_key().clone());
             let mut config = server::config(host_key, true);
             config.channel_buffer_size = 1;
+            if advance_setup_deadline {
+                config.inactivity_timeout = Some(Duration::from_secs(30));
+            }
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let peer_disconnect = socket2::SockRef::from(&peer).try_clone().unwrap();
             let (socket, address) = listener.accept().await.unwrap();
             let handler = server.new_client(Some(address));
             let pending = handler.pending_channels();
@@ -218,16 +260,56 @@ mod tests {
                 channel.data_bytes("second").await.unwrap();
                 // The undrained first channel prevents the server from answering another request.
                 assert!(timeout(Duration::from_millis(100), client.channel_open_session()).await.is_err());
+                if read_pending {
+                    let mut pending_channel = retired.upgrade().unwrap().lock().remove(&channel.id()).unwrap().into_channel();
+                    for expected in ["first", "second"] {
+                        let Some(russh::ChannelMsg::Data { data }) = pending_channel.wait().await else {
+                            panic!("pending stdin was lost");
+                        };
+                        assert_eq!(&data[..], expected.as_bytes());
+                    }
+                }
             }
             assert!(!closed.is_cancelled());
-            std::fs::write(policy.path(), r#"{"authorities":[]}"#).unwrap();
-            state.events.publish(Audited { action: Action::ProjectUpdate, user: Some(user.id), owner: Default::default(), metadata: None });
+            if advance_setup_deadline {
+                // Keep virtual time under explicit control while real loopback I/O runs.
+                let clock = tokio_util::task::AbortOnDropHandle::new(state.shutdown.spawn(async {
+                    loop { tokio::task::yield_now().await; }
+                }));
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(29)).await;
+                assert!(!closed.is_cancelled());
+                if starts_daemon {
+                    // Reset transport inactivity without touching the channel setup timer.
+                    client.send_ping().await.unwrap();
+                }
+                tokio::time::advance(Duration::from_secs(2)).await;
+                if starts_daemon {
+                    assert!(!closed.is_cancelled(), "setup deadline closed an active command");
+                }
+                tokio::time::resume();
+                drop(clock);
+                if !starts_daemon {
+                    tokio::select! {
+                        () = closed.cancelled() => {},
+                        message = channel.wait() => assert!(matches!(message, Some(russh::ChannelMsg::Close) | None)),
+                    }
+                }
+            }
+            if peer_leaves {
+                peer_disconnect.shutdown(std::net::Shutdown::Both).unwrap();
+            } else if !closed.is_cancelled() {
+                std::fs::write(policy.path(), r#"{"authorities":[]}"#).unwrap();
+                state.events.publish(Audited { action: Action::ProjectUpdate, user: Some(user.id), owner: Default::default(), metadata: None });
+            }
             closed.cancelled().await;
             running.await.expect("connection task panicked").unwrap();
-            assert!(retired.upgrade().is_none(), "SSH session retained its pending channel receivers after revocation");
+            timeout(TEST_TIMEOUT, async {
+                while retired.upgrade().is_some() { tokio::task::yield_now().await; }
+            }).await.expect("SSH session retained its pending channel receivers after closure");
             let _ = client.await;
             assert!(state.shutdown.cancel_and_drain(TEST_TIMEOUT).await, "revoked session retained active channel work");
-        }).await.expect("revoked SSH session did not terminate");
+        }).await.unwrap_or_else(|error| panic!("SSH session did not terminate: daemon={starts_daemon}, peer_leaves={peer_leaves}, read_pending={read_pending}, setup_deadline={advance_setup_deadline}: {error}"));
         }
     }
 

@@ -501,7 +501,7 @@ mod tests {
             user: user.id,
             role: role.id,
         };
-        let cache = CacheId::now_v7();
+        let caches = [CacheId::now_v7(), CacheId::now_v7()];
         let mut db = mock_db();
         for index in 0..2 {
             db = db
@@ -510,16 +510,27 @@ mod tests {
                 .append_query_results([vec![project.clone()]])
                 .append_query_results([vec![access.clone()]])
                 .append_query_results([vec![role.clone()]])
-                .append_query_results([vec![BTreeMap::from([(
-                    "cache".to_owned(),
-                    Value::from(cache.into_inner()),
-                )])]]);
+                .append_query_results([caches
+                    .iter()
+                    .cycle()
+                    .skip(index)
+                    .take(caches.len())
+                    .map(|cache| {
+                        BTreeMap::from([("cache".to_owned(), Value::from(cache.into_inner()))])
+                    })
+                    .collect::<Vec<_>>()]);
             if index == 0 {
                 db = db.append_query_results([vec![key.clone()]]);
             }
         }
-        let db = db.into_connection();
-        let (policy, _) = issued_certificate_policy();
+        let db = db
+            .append_query_results([vec![key.clone()]])
+            .append_query_results([vec![MUser {
+                active: false,
+                ..user.clone()
+            }]])
+            .into_connection();
+        let policy = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(policy.path(), r#"{"authorities":[]}"#).unwrap();
         let path = policy.path().to_str().unwrap().to_owned();
         let state = TestState::new()
@@ -538,7 +549,7 @@ mod tests {
         assert_eq!(session.permissions, role.permission);
         assert_eq!(
             session.readable_cache_ids_or_closed_error().unwrap(),
-            &[cache]
+            &caches
         );
         assert!(matches!(&session.target, Some(GatewayTarget::Task(name)) if name == "task"));
         assert!(
@@ -546,6 +557,32 @@ mod tests {
                 .await
                 .unwrap()
         );
+        for (permissions, readable) in [
+            (
+                role.permission & !mask_from(&[Permission::TriggerEvaluation]),
+                &caches[..],
+            ),
+            (role.permission, &caches[..1]),
+        ] {
+            assert!(
+                !session.matches_user_project_permissions_and_readable_cache_ids_if_not_closed(
+                    user.id,
+                    project.id,
+                    permissions,
+                    readable,
+                )
+            );
+        }
+        assert!(session.may(Permission::TriggerEvaluation));
+        assert!(
+            !crate::server::recheck_session_access_and_cancel_on_change_or_error(
+                &session,
+                &Credential::RegisteredKey("SHA256:known".into()),
+            )
+            .await
+        );
+        assert!(!session.may(Permission::TriggerEvaluation));
+        assert!(session.readable_cache_ids_or_closed_error().is_err());
         let log = raw_statements(db.into_transaction_log());
         let update = log
             .iter()
@@ -556,9 +593,6 @@ mod tests {
             update.values.as_ref().unwrap().0[0],
             Value::ChronoDateTime(Some(_))
         ));
-        assert!(session.may(Permission::TriggerEvaluation));
-        session.closed.cancel();
-        assert!(!session.may(Permission::TriggerEvaluation));
     }
 
     #[tokio::test]

@@ -52,7 +52,9 @@ Alternatively, set `services.gradient.ssh.certificateAuthoritiesFile` to a JSON 
 
 The user must exist and have project access. Account renames do not change the binding. Set `nix.gradient-ssh.certificateFile` to the matching user certificate.
 
-New connections and open-session access checks reload the policy. Access checks use a 60-second polling interval and relevant access-change events. Certificate expiry closes the connection.
+New connections and open-session access checks reload the policy. Access is checked again before channels are admitted, then every 60 seconds and after relevant access-change events. An access check that fails or takes more than 10 seconds closes the connection. Certificate expiry also closes the connection. FIDO certificate keys are not supported until user-presence flags can be enforced.
+
+Pending channels expire at the SSH inactivity timeout. Starting a command cancels this setup deadline without changing the transport's inactivity timeout.
 
 Revoked fingerprints use SHA256 and identify a certificate's underlying public key or its signing CA. Certificate logins support project stores only. Exec-job gateway logins and certificates with critical options are rejected. Registered-key authentication remains independent.
 

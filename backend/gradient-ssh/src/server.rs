@@ -11,6 +11,7 @@ use crate::gateway::{TerminalSize, run_forward, run_shell};
 use crate::gateway_user::{GatewayTarget, gateway_shell_kind};
 use crate::roots::Roots;
 use crate::session::{Session, SshHandles};
+use gradient_types::events::EventRx;
 use gradient_types::events::access_recheck::wait_until_access_check_fails;
 use gradient_util::shutdown::CancellationToken;
 use gradient_util::sync::Mutex;
@@ -24,6 +25,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio_util::sync::DropGuard;
+
+const ACCESS_RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn config(host_key: PrivateKey, certificate_authentication: bool) -> russh::server::Config {
     let mut preferred = gradient_util::ssh::ALGORITHMS;
@@ -69,6 +73,8 @@ impl russh::server::Server for SshServer {
             roots: self.roots.clone(),
             session: None,
             credential: None,
+            access_events: None,
+            pending_channel_timeout: None,
             closed: self.handles.db.shutdown.child_token(),
             channels: Arc::new(Default::default()),
             sizes: HashMap::new(),
@@ -81,9 +87,22 @@ pub struct Connection {
     roots: Arc<Roots>,
     session: Option<Arc<Session>>,
     credential: Option<Credential>,
+    access_events: Option<EventRx>,
+    pending_channel_timeout: Option<Duration>,
     closed: CancellationToken,
-    channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+    channels: Arc<Mutex<HashMap<ChannelId, PendingChannel>>>,
     sizes: HashMap<ChannelId, watch::Sender<(u16, u16)>>,
+}
+
+pub(crate) struct PendingChannel {
+    channel: Channel<Msg>,
+    _setup: DropGuard,
+}
+
+impl PendingChannel {
+    pub(crate) fn into_channel(self) -> Channel<Msg> {
+        self.channel
+    }
 }
 
 fn terminal_size(cols: u32, rows: u32) -> (u16, u16) {
@@ -96,8 +115,12 @@ impl Connection {
         self.closed.clone()
     }
 
-    pub(crate) fn pending_channels(&self) -> Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>> {
+    pub(crate) fn pending_channels(&self) -> Arc<Mutex<HashMap<ChannelId, PendingChannel>>> {
         Arc::clone(&self.channels)
+    }
+
+    pub(crate) fn set_pending_channel_timeout(&mut self, timeout: Option<Duration>) {
+        self.pending_channel_timeout = timeout;
     }
 
     fn spawn_channel_work(
@@ -134,7 +157,11 @@ impl Connection {
         let Some((user_session, target)) = self.gateway_target() else {
             return session.channel_failure(id);
         };
-        let channel = self.channels.lock().remove(&id);
+        let channel = self
+            .channels
+            .lock()
+            .remove(&id)
+            .map(PendingChannel::into_channel);
         let Some(channel) = channel else {
             return session.channel_failure(id);
         };
@@ -163,18 +190,13 @@ async fn recheck_connection_access_and_disconnect_if_changed(
     session: Arc<Session>,
     credential: Credential,
     connection_closed: CancellationToken,
+    access_events: EventRx,
 ) {
-    let access_lost = wait_until_access_check_fails(
-        session.handles.db.events.subscribe(),
-        Some(session.user.id),
-        || {
-            let session = Arc::clone(&session);
-            let credential = credential.clone();
-            async move {
-                recheck_session_access_and_cancel_on_change_or_error(&session, &credential).await
-            }
-        },
-    );
+    let access_lost = wait_until_access_check_fails(access_events, Some(session.user.id), || {
+        let session = Arc::clone(&session);
+        let credential = credential.clone();
+        async move { recheck_session_access_and_cancel_on_change_or_error(&session, &credential).await }
+    });
     tokio::select! {
         () = session.closed.cancelled() => {},
         () = access_lost => {}
@@ -203,17 +225,31 @@ pub(crate) async fn recheck_session_access_and_cancel_on_change_or_error(
     session: &Session,
     credential: &Credential,
 ) -> bool {
-    match check_session_access(session, credential).await {
-        Ok(true) => return true,
-        Ok(false) => {}
-        Err(error) => {
+    access_check_holds_or_cancel_on_change_or_error(
+        &session.closed,
+        check_session_access(session, credential),
+    )
+    .await
+}
+
+async fn access_check_holds_or_cancel_on_change_or_error(
+    closed: &CancellationToken,
+    access_check: impl Future<Output = anyhow::Result<bool>>,
+) -> bool {
+    match tokio::time::timeout(ACCESS_RECHECK_TIMEOUT, access_check).await {
+        Ok(Ok(true)) => return true,
+        Ok(Ok(false)) => {}
+        Ok(Err(error)) => {
             tracing::warn!(
                 %error,
                 "Access recheck of the SSH session failed. Closing the connection."
             );
         }
+        Err(error) => {
+            tracing::warn!(%error, "SSH access recheck timed out. Closing the connection.");
+        }
     }
-    session.closed.cancel();
+    closed.cancel();
     false
 }
 
@@ -247,6 +283,7 @@ impl russh::server::Handler for Connection {
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         let fingerprint = fingerprint(key.public_key);
+        let access_events = self.handles.db.events.subscribe();
         let authorized = tokio::select! {
             biased;
             () = self.closed.cancelled() => {
@@ -261,6 +298,7 @@ impl russh::server::Handler for Connection {
             Ok(session) => {
                 self.session = Some(session);
                 self.credential = Some(Credential::RegisteredKey(fingerprint));
+                self.access_events = Some(access_events);
                 Ok(Auth::Accept)
             }
             Err(_) => Ok(Auth::reject()),
@@ -272,6 +310,7 @@ impl russh::server::Handler for Connection {
         user: &str,
         certificate: &Certificate,
     ) -> Result<Auth, Self::Error> {
+        let access_events = self.handles.db.events.subscribe();
         let authorized = tokio::select! {
             biased;
             () = self.closed.cancelled() => {
@@ -294,6 +333,7 @@ impl russh::server::Handler for Connection {
                 }
                 self.session = Some(session);
                 self.credential = Some(credential);
+                self.access_events = Some(access_events);
                 Ok(Auth::Accept)
             }
             Err(_) => Ok(Auth::reject()),
@@ -301,9 +341,26 @@ impl russh::server::Handler for Connection {
     }
 
     async fn auth_succeeded(&mut self, _session: &mut SshSession) -> Result<(), Self::Error> {
-        if let (Some(user_session), Some(credential)) =
-            (self.session.clone(), self.credential.clone())
-        {
+        if let (Some(user_session), Some(credential), Some(access_events)) = (
+            self.session.clone(),
+            self.credential.clone(),
+            self.access_events.take(),
+        ) {
+            let valid = tokio::select! {
+                biased;
+                () = self.closed.cancelled() => false,
+                () = wait_for_credential_expiry(&credential) => false,
+                valid = recheck_session_access_and_cancel_on_change_or_error(&user_session, &credential) => valid,
+            };
+            if !valid {
+                user_session.closed.cancel();
+                self.closed.cancel();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "SSH access changed during authentication",
+                )
+                .into());
+            }
             self.handles
                 .db
                 .shutdown
@@ -311,6 +368,7 @@ impl russh::server::Handler for Connection {
                     user_session,
                     credential,
                     self.closed.clone(),
+                    access_events,
                 ));
         }
         Ok(())
@@ -320,7 +378,7 @@ impl russh::server::Handler for Connection {
         &mut self,
         channel: Channel<Msg>,
         reply: ChannelOpenHandle,
-        _session: &mut SshSession,
+        session: &mut SshSession,
     ) -> Result<(), Self::Error> {
         if self
             .session
@@ -332,16 +390,47 @@ impl russh::server::Handler for Connection {
                 .await;
             return Ok(());
         }
+        let id = channel.id();
+        let setup = self.closed.child_token();
         let inserted = {
             let mut channels = self.channels.lock();
             if self.closed.is_cancelled() {
                 false
             } else {
-                channels.insert(channel.id(), channel);
+                channels.insert(
+                    id,
+                    PendingChannel {
+                        channel,
+                        _setup: setup.clone().drop_guard(),
+                    },
+                );
                 true
             }
         };
         if inserted {
+            if let Some(timeout) = self.pending_channel_timeout {
+                let channels = Arc::clone(&self.channels);
+                let handle = session.handle();
+                let connection_closed = self.closed.clone();
+                let deadline = tokio::time::sleep(timeout);
+                self.handles.db.shutdown.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        () = setup.cancelled() => return,
+                        () = deadline => {},
+                    }
+                    // Drop only this pending receiver before sending its close; active
+                    // channels have already taken ownership and cancelled the setup guard.
+                    let expired = channels.lock().remove(&id).is_some();
+                    if expired {
+                        tokio::select! {
+                            biased;
+                            () = connection_closed.cancelled() => {},
+                            _ = handle.close(id) => {},
+                        }
+                    }
+                });
+            }
             reply.accept().await;
         } else {
             reply
@@ -360,7 +449,11 @@ impl russh::server::Handler for Connection {
         if self.gateway_target().is_some() {
             return self.start_gateway_shell(id, Some(data), session);
         }
-        let channel = self.channels.lock().remove(&id);
+        let channel = self
+            .channels
+            .lock()
+            .remove(&id)
+            .map(PendingChannel::into_channel);
         let (Some(channel), Some(user_session)) = (channel, self.session.clone()) else {
             return session.channel_failure(id);
         };
@@ -488,10 +581,10 @@ mod tests {
     use russh::server::{Handler as _, Server as _};
     use tokio::sync::mpsc;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn active_channel_work_releases_its_resources_on_either_cancellation_signal() {
-        for close_connection in [false, true] {
-            tokio::time::timeout(Duration::from_secs(5), async {
+        for (close_connection, stalled_check) in [(false, false), (true, false), (false, true)] {
+            tokio::time::timeout(Duration::from_secs(20), async {
                 let state = TestState::new().build();
                 let mut server = SshServer::new(
                     SshHandles::for_tests(&state),
@@ -508,7 +601,16 @@ mod tests {
                     std::future::pending::<()>().await;
                 });
                 active.await.unwrap();
-                if close_connection {
+                if stalled_check {
+                    assert!(
+                        !access_check_holds_or_cancel_on_change_or_error(
+                            &session_closed,
+                            std::future::pending(),
+                        )
+                        .await
+                    );
+                    assert!(!connection.closed.is_cancelled());
+                } else if close_connection {
                     connection.closed.cancel();
                     assert!(!session_closed.is_cancelled());
                 } else {
@@ -570,12 +672,146 @@ mod tests {
             key: VerifiedPublicKey<'_>,
         ) -> Result<Auth, Self::Error> {
             let auth = self.connection.auth_publickey(user, key).await?;
-            assert!(self.connection.session.is_none());
-            assert!(self.connection.credential.is_none());
+            if auth == Auth::Accept {
+                use gradient_types::events::audit::{Action, Audited};
+                self.connection.handles.db.events.publish(Audited {
+                    action: Action::SshKeyDelete,
+                    user: self
+                        .connection
+                        .session
+                        .as_ref()
+                        .map(|session| session.user.id),
+                    owner: Default::default(),
+                    metadata: None,
+                });
+            } else {
+                assert!(self.connection.session.is_none());
+                assert!(self.connection.credential.is_none());
+            }
             self.callbacks
                 .send(("verified", key.algorithm.clone(), auth == Auth::Accept))
                 .unwrap();
             Ok(auth)
+        }
+
+        async fn auth_succeeded(&mut self, session: &mut SshSession) -> Result<(), Self::Error> {
+            self.connection.auth_succeeded(session).await
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            session: &mut SshSession,
+        ) -> Result<(), Self::Error> {
+            self.connection
+                .channel_open_session(channel, reply, session)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_handoff_checks_current_access_and_retains_earlier_revocation_events() {
+        use gradient_fixtures::rows;
+        use gradient_types::{MProjectAccess, MRole, MUser};
+        use sea_orm::Value;
+        use std::collections::BTreeMap;
+
+        for inactive_at_initial_check in [false, true] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let user = rows::user();
+                let project = rows::project();
+                let key = gradient_types::MUserSshKey {
+                    user: user.id,
+                    ..Default::default()
+                };
+                let role = MRole {
+                    permission: i64::MAX,
+                    ..Default::default()
+                };
+                let access = MProjectAccess {
+                    project: project.id,
+                    user: user.id,
+                    role: role.id,
+                };
+                let mut db = mock_db();
+                for index in 0..2 {
+                    db = db.append_query_results([vec![key.clone()]]);
+                    if index == 1 && inactive_at_initial_check {
+                        db = db.append_query_results([vec![MUser {
+                            active: false,
+                            ..user.clone()
+                        }]]);
+                        break;
+                    }
+                    db = db
+                        .append_query_results([vec![user.clone()]])
+                        .append_query_results([vec![project.clone()]])
+                        .append_query_results([vec![access.clone()]])
+                        .append_query_results([vec![role.clone()]])
+                        .append_query_results([Vec::<BTreeMap<String, Value>>::new()]);
+                    if index == 0 {
+                        db = db.append_query_results([vec![key.clone()]]);
+                    }
+                }
+                if !inactive_at_initial_check {
+                    db = db
+                        .append_query_results([vec![key]])
+                        .append_query_results([vec![MUser {
+                            active: false,
+                            ..user
+                        }]]);
+                }
+                let state = TestState::new().web_db(db.into_connection()).build();
+                let mut server = SshServer::new(
+                    SshHandles::for_tests(&state),
+                    Arc::new(Roots::new(crate::ROOTS_TTL)),
+                );
+                let connection = server.new_client(None);
+                let closed = connection.closed();
+                let (callbacks, _received) = mpsc::unbounded_channel();
+                let handler = RecordingConnection {
+                    connection,
+                    callbacks,
+                };
+                let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+                let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+                let (client, running) = tokio::join!(
+                    russh::client::connect_stream(
+                        Arc::new(russh::client::Config::default()),
+                        client_stream,
+                        TestClient
+                    ),
+                    russh::server::run_stream(
+                        Arc::new(config(host_key, false)),
+                        server_stream,
+                        handler
+                    ),
+                );
+                let mut client = client.unwrap();
+                let key =
+                    Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
+                let auth = client
+                    .authenticate_publickey(&project.name, PrivateKeyWithHashAlg::new(key, None))
+                    .await;
+                if !inactive_at_initial_check {
+                    assert!(auth.unwrap().success());
+                }
+                closed.cancelled().await;
+                assert!(client.channel_open_session().await.is_err());
+                let _ = client
+                    .disconnect(russh::Disconnect::ByApplication, "", "")
+                    .await;
+                let _ = running.unwrap().await;
+                assert!(
+                    state
+                        .shutdown
+                        .cancel_and_drain(Duration::from_secs(2))
+                        .await
+                );
+            })
+            .await
+            .expect("auth handoff allowed stale access or lost the revocation event");
         }
     }
 

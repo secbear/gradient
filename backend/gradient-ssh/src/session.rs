@@ -13,6 +13,7 @@ use gradient_storage::admission::UploadAdmission;
 use gradient_types::permissions::{Permission, PermissionMask, mask_grants};
 use gradient_types::*;
 use gradient_util::shutdown::CancellationToken;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -98,6 +99,9 @@ impl Session {
             && permissions == self.permissions
             && self
                 .readable_cache_ids_or_closed_error()
-                .is_ok_and(|readable| readable == caches)
+                .is_ok_and(|readable| {
+                    readable.iter().collect::<BTreeSet<_>>()
+                        == caches.iter().collect::<BTreeSet<_>>()
+                })
     }
 }

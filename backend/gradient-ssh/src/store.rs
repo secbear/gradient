@@ -590,8 +590,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn access_recheck_database_error_closes_session_and_next_drv_query_does_not_read_cache_paths_or_reach_drv_trust_check_and_transaction_log_has_only_ssh_key_lookup()
-     {
+    async fn failed_access_recheck_closes_the_store_before_further_queries() {
         let db = mock_db()
             .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
             .into_connection();

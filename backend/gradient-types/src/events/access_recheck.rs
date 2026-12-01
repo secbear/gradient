@@ -11,6 +11,8 @@ use std::time::Duration;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::{Instant, interval_at};
 
+const MAX_COALESCED_EVENTS: usize = 64;
+
 const AUDIT_ACTIONS_ON_OWN_ACCOUNT_THAT_CHANGE_ACCESS: &[Action] = &[
     Action::Logout,
     Action::UserDelete,
@@ -88,13 +90,14 @@ fn audit_event_can_change_stream_access(event: &Event, caller: Option<UserId>) -
 }
 
 fn drain_pending_audit_events(audit_events: &mut EventRx) -> bool {
-    loop {
+    for _ in 0..MAX_COALESCED_EVENTS {
         match audit_events.try_recv() {
             Ok(_) | Err(TryRecvError::Lagged(_)) => {}
             Err(TryRecvError::Empty) => return true,
             Err(TryRecvError::Closed) => return false,
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -137,5 +140,31 @@ mod tests {
             ..api_key_revoked_by(UserId::now_v7())
         });
         assert!(timeout(Duration::from_secs(5), &mut wait).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn queued_events_cannot_delay_access_checks_until_the_bus_is_empty() {
+        let bus = EventBus::default();
+        let mut checks = 0;
+        let wait = wait_until_access_check_fails(bus.subscribe(), None, || {
+            checks += 1;
+            std::future::ready(checks < 2)
+        });
+        for _ in 0..MAX_COALESCED_EVENTS * 3 {
+            bus.publish(Audited {
+                action: Action::ProjectUpdate,
+                ..api_key_revoked_by(UserId::now_v7())
+            });
+        }
+        assert!(timeout(Duration::from_secs(2), wait).await.is_ok());
+        assert_eq!(checks, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_still_checks_access_after_the_event_bus_closes() {
+        let bus = EventBus::default();
+        let wait = wait_until_access_check_fails(bus.subscribe(), None, || async { false });
+        drop(bus);
+        assert!(timeout(Duration::from_secs(61), wait).await.is_ok());
     }
 }

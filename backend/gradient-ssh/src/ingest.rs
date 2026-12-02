@@ -73,12 +73,19 @@ pub async fn stage(
             claim.committed();
         }
 
-        tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
-        let announced = normalize_nar_hash(&info.nar_hash.as_sri().to_string());
-        if known.nar_hash.as_deref().map(normalize_nar_hash) == Some(announced) {
+        let announced = info.nar_hash.as_sri().to_string();
+        if known.nar_hash.as_deref().map(normalize_nar_hash) == Some(normalize_nar_hash(&announced))
+        {
+            gradient_storage::verify_nar_reader(
+                reader.take(info.nar_size.saturating_add(1)),
+                &announced,
+                info.nar_size,
+            )
+            .await?;
             return Ok(Pending::Known(known));
         }
 
+        tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
         debug!(path = %info.original, "other content is stored for this path; dropping the upload");
         return Ok(Pending::OtherContentStored);
     }
@@ -365,6 +372,51 @@ mod tests {
 
         let e = import(&session, &info, NAR).await.expect_err("too long");
         assert!(e.to_string().contains("longer than announced"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_known_path_is_reused_only_after_verifying_the_upload() {
+        let existing = MCachedPath {
+            hash: "0123456789abcdfghijklmnpqrsvwxyz".into(),
+            package: "hello".into(),
+            nar_hash: Some(NarHash::digest(NAR).as_sri().to_string()),
+            nar_size: Some(NAR.len() as i64),
+            file_hash: Some("sha256-x".into()),
+            confirmed: true,
+            ..Default::default()
+        };
+        let mut tampered = NAR.to_vec();
+        tampered[0] ^= 1;
+        let overlong = [NAR, NAR].concat();
+        for (body, mismatch, remaining) in [
+            (NAR, None, &[][..]),
+            (tampered.as_slice(), Some("NAR content hash"), &[][..]),
+            (&NAR[..NAR.len() - 1], Some("NAR size"), &[][..]),
+            (
+                overlong.as_slice(),
+                Some("NAR size"),
+                &overlong[NAR.len() + 1..],
+            ),
+        ] {
+            let db = mock_db()
+                .append_query_results([vec![existing.clone()]])
+                .into_connection();
+            let session = session(db.clone(), mask_from(&[Permission::TriggerEvaluation])).await;
+            let mut upload = body;
+            let result = stage(&session, &info(NAR), &mut upload).await;
+            if let Some(message) = mismatch {
+                let error = result.err().expect("invalid known-path upload accepted");
+                assert!(error.to_string().contains(message), "{error}");
+            } else {
+                let Pending::Known(known) = result.expect("valid known-path upload") else {
+                    panic!("the stored path should be reused");
+                };
+                assert_eq!(known, existing);
+            }
+            assert_eq!(upload, remaining);
+            let log = db.into_transaction_log();
+            assert_eq!(log.len(), 1, "only the lookup, nothing signed: {log:?}");
+        }
     }
 
     #[tokio::test]

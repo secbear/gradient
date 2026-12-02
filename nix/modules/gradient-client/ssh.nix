@@ -85,7 +85,7 @@ in {
       Host ${cfg.host}
         User ${cfg.project}
         Port ${toString cfg.port}
-        IdentityFile ${cfg.identityFile}
+        IdentityFile "${lib.escape [ "\\" "\"" ] cfg.identityFile}"
         ${lib.optionalString (cfg.certificateFile != null) ''CertificateFile "${lib.escape [ "\\" "\"" ] cfg.certificateFile}"''}
         IPQoS cs0
     '';

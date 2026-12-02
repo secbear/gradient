@@ -472,6 +472,141 @@ mod tests {
         assert!(!check_session_access(&session, &credential).await.unwrap());
     }
 
+    #[tokio::test]
+    async fn shared_certificate_accounts_keep_callers_and_renewal_isolated() {
+        use gradient_types::permissions::{Permission, mask_from};
+        use ssh_key::{Algorithm, PrivateKey, certificate::Builder};
+
+        let mut rng = rand::rng();
+        let issuer = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let alice = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let bob = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let issue = |key: &PrivateKey, name: &str, after, before| {
+            let mut certificate = Builder::new_with_random_nonce(
+                &mut rand::rng(),
+                key.public_key().key_data().clone(),
+                after,
+                before,
+            )
+            .unwrap();
+            certificate.key_id(name).unwrap();
+            certificate.valid_principal("shared-build").unwrap();
+            certificate.sign(&issuer).unwrap()
+        };
+        let expired = issue(&alice, "alice@example.test", now - 300, now - 60);
+        let alice_certificate = issue(&alice, "alice@example.test", now - 60, now + 300);
+        let bob_certificate = issue(&bob, "bob@example.test", now - 60, now + 600);
+        let renewed = issue(&alice, "alice@example.test", now - 60, now + 900);
+        let user = MUser {
+            username: "shared-builder".into(),
+            superuser: false,
+            ..gradient_fixtures::rows::user()
+        };
+        let project = gradient_fixtures::rows::project();
+        let role = MRole {
+            id: RoleId::now_v7(),
+            permission: mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]),
+            ..Default::default()
+        };
+        let access = MProjectAccess {
+            project: project.id,
+            user: user.id,
+            role: role.id,
+        };
+        let policy_contents = |revoked: &[String]| {
+            format!(
+                r#"{{"authorities":[{{"public_key":{key},"bindings":[{{"principals":["shared-build"],"user_id":{user}}}]}}],"revoked_key_fingerprints":{revoked}}}"#,
+                key = serde_json::to_string(&issuer.public_key().to_openssh().unwrap()).unwrap(),
+                user = serde_json::to_string(&user.id).unwrap(),
+                revoked = serde_json::to_string(revoked).unwrap(),
+            )
+        };
+        let policy = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(policy.path(), policy_contents(&[])).unwrap();
+        let path = policy.path().to_str().unwrap().to_owned();
+        let mut db = mock_db();
+        for _ in 0..5 {
+            db = db
+                .append_query_results([vec![user.clone()]])
+                .append_query_results([vec![project.clone()]])
+                .append_query_results([vec![access.clone()]])
+                .append_query_results([vec![role.clone()]])
+                .append_query_results([Vec::<BTreeMap<String, Value>>::new()]);
+        }
+        let state = TestState::new()
+            .web_db(db.into_connection())
+            .config(move |cfg| cfg.ssh.certificate_authorities_file = Some(path))
+            .build();
+        let handles = SshHandles::for_tests(&state);
+        let (alice_session, alice_credential) =
+            authorize_certificate(&handles, &project.name, &alice_certificate)
+                .await
+                .unwrap();
+        let (bob_session, bob_credential) =
+            authorize_certificate(&handles, &project.name, &bob_certificate)
+                .await
+                .unwrap();
+        for session in [&alice_session, &bob_session] {
+            assert_eq!(session.user.id, user.id);
+            assert!(!session.user.superuser);
+            assert!(session.may(Permission::TriggerEvaluation));
+            assert!(!session.may(Permission::ManageMembers));
+            assert!(!session.may(Permission::ManageWorkers));
+            assert!(session.target.is_none());
+        }
+        assert!(
+            authorize_certificate(&handles, &project.name, &expired)
+                .await
+                .is_err()
+        );
+        let alice_key = alice_certificate
+            .public_key()
+            .fingerprint(ssh_key::HashAlg::Sha256)
+            .to_string();
+        let bob_key = bob_certificate
+            .public_key()
+            .fingerprint(ssh_key::HashAlg::Sha256)
+            .to_string();
+        assert_ne!(alice_key, bob_key);
+        std::fs::write(policy.path(), policy_contents(&[alice_key])).unwrap();
+        assert!(
+            !crate::server::recheck_session_access_and_cancel_on_change_or_error(
+                &alice_session,
+                &alice_credential
+            )
+            .await
+        );
+        assert!(alice_session.closed.is_cancelled());
+        assert!(
+            crate::server::recheck_session_access_and_cancel_on_change_or_error(
+                &bob_session,
+                &bob_credential
+            )
+            .await
+        );
+        assert!(!bob_session.closed.is_cancelled());
+        assert!(
+            authorize_certificate(&handles, &project.name, &renewed)
+                .await
+                .is_err()
+        );
+        std::fs::write(policy.path(), policy_contents(&[])).unwrap();
+        let (renewed_session, _) = authorize_certificate(&handles, &project.name, &renewed)
+            .await
+            .unwrap();
+        assert_eq!(renewed_session.user.id, user.id);
+        assert!(
+            check_session_access(&bob_session, &bob_credential)
+                .await
+                .unwrap()
+        );
+        assert!(!bob_session.closed.is_cancelled());
+    }
+
     #[test]
     fn fingerprints_match_the_web_format() {
         let key = PublicKey::from_openssh(KEY).expect("key");

@@ -3247,6 +3247,31 @@ export type TeamWorkerEntry = WorkerConnection & {
   requested_by_admin: boolean;
 };
 
+export interface TeamWorkerRegistrationReceipt {
+  request_id: string;
+  worker_id: string;
+  peer_id: string;
+  registered_at: string;
+  registration_status: TeamWorkerRegistrationStatus;
+}
+
+export type TeamWorkerRegistrationResult = {
+  receipt: TeamWorkerRegistrationReceipt;
+  registration: WorkerRegistrationResponse;
+  state: "created";
+} | {
+  receipt: TeamWorkerRegistrationReceipt;
+  state: "existing";
+};
+
+export interface TeamWorkerRegistrationScope {
+  team_id: TeamId;
+  api_key_id: ApiId;
+  user_id: UserId;
+}
+
+export type TeamWorkerRegistrationStatus = "current" | "deleted" | "replaced";
+
 export type Tier = "starred_active" | "active" | "starred" | "team" | "member";
 
 export interface TopProjectBuildTime {

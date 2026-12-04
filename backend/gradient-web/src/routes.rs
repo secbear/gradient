@@ -108,6 +108,11 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     teams::workers::post_team_worker
                 ))
                 .routes(routes!(teams::demand::get_team_worker_demand))
+                .routes(routes!(teams::worker_registration_receipts::get_team_worker_registration_scope))
+                .routes(routes!(
+                    teams::worker_registration_receipts::get_team_worker_registration_receipt,
+                    teams::worker_registration_receipts::put_team_worker_registration
+                ))
                 .routes(routes!(
                     teams::workers::patch_team_worker,
                     teams::workers::delete_team_worker

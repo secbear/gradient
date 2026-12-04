@@ -81,6 +81,21 @@ async fn granted_projects(db: &WebDb, team: TeamId) -> WebResult<HashSet<Project
     )
 }
 
+pub(super) async fn notify_registered_team_worker(
+    db: &WebDb,
+    scheduler: &Scheduler,
+    team: TeamId,
+    worker_id: &str,
+) -> WebResult<()> {
+    scheduler.request_reauth(worker_id).await;
+    for project in granted_projects(db, team).await? {
+        if let Err(e) = gradient_ci::unpark_no_workers_for_project(db, project).await {
+            tracing::warn!(error = %e, project_id = %project, "failed to unpark evaluations after a team worker registration");
+        }
+    }
+    Ok(())
+}
+
 async fn find_team_worker(db: &WebDb, team: TeamId, worker_id: &str) -> WebResult<MTeamWorker> {
     gradient_db::teams::workers::worker_of_team(db, team, worker_id)
         .await?
@@ -259,12 +274,7 @@ pub async fn post_team_worker(
         gradient_db::teams::workers::register(&state.web_db, worker).await?;
     }
 
-    scheduler.request_reauth(&worker_id).await;
-    for project in granted_projects(&state.web_db, team.id).await? {
-        if let Err(e) = gradient_ci::unpark_no_workers_for_project(&state.web_db, project).await {
-            tracing::warn!(error = %e, project_id = %project, "failed to unpark evaluations after a team worker registration");
-        }
-    }
+    notify_registered_team_worker(&state.web_db, &scheduler, team.id, &worker_id).await?;
 
     audit
         .write(

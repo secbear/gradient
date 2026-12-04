@@ -102,6 +102,7 @@ pub mod team_project;
 pub mod team_project_request;
 pub mod team_user;
 pub mod team_worker;
+pub mod team_worker_registration_receipt;
 pub mod upload_session;
 pub mod upstream_metric;
 pub mod user;

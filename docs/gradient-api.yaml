@@ -14180,6 +14180,149 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/teams/{team}/workers/registrations/scope:
+    get:
+      tags:
+      - teams
+      summary: Read the caller's worker registration scope
+      description: Requires a team API key and current team Admin authority. Save these IDs before starting a registration and present them on receipt GET and PUT requests. This prevents credential replacement or team reassignment from changing a persisted request's namespace.
+      operationId: getTeamWorkerRegistrationScope
+      parameters:
+      - name: team
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Registration scope
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/TeamWorkerRegistrationScope'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/teams/{team}/workers/registrations/{request_id}:
+    get:
+      tags:
+      - teams
+      summary: Read a worker registration receipt
+      description: 'Requires the originating team API key, saved registration scope and current team Admin authority. Returns identity only, never a token. A receipt survives worker deletion. Status distinguishes the original registration from deletion or replacement, not connection health. A missing receipt does not rule out an in-flight registration: retry PUT with the same request ID and saved scope.'
+      operationId: getTeamWorkerRegistrationReceipt
+      parameters:
+      - name: team
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: request_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: team_id
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/TeamId'
+      - name: api_key_id
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      - name: user_id
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/UserId'
+      responses:
+        '200':
+          description: Registration receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/TeamWorkerRegistrationReceipt'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    put:
+      tags:
+      - teams
+      summary: Register a worker once per request ID
+      description: Requires a team API key, saved registration scope and current team Admin authority. Scope is the team, originating key and request ID. The first successful creation returns the native registration and one-time token. Repeats return identity-only receipts; changed settings return 409. Deleting the worker does not permit recreation under this request ID. To replace a registration whose token was lost, remove the known registration and use a new request ID.
+      operationId: registerTeamWorkerWithReceipt
+      parameters:
+      - name: team
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: request_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: team_id
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/TeamId'
+      - name: api_key_id
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      - name: user_id
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/UserId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterWorkerRequest'
+        required: true
+      responses:
+        '200':
+          description: Created registration or existing receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/TeamWorkerRegistrationResult'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/teams/{team}/workers/{worker_id}:
     delete:
       tags:
@@ -25919,6 +26062,73 @@ components:
             - type: 'null'
           requested_by_admin:
             type: boolean
+    TeamWorkerRegistrationReceipt:
+      type: object
+      required:
+      - request_id
+      - worker_id
+      - peer_id
+      - registered_at
+      - registration_status
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        worker_id:
+          type: string
+        peer_id:
+          type: string
+        registered_at:
+          type: string
+          format: date-time
+        registration_status:
+          $ref: '#/components/schemas/TeamWorkerRegistrationStatus'
+    TeamWorkerRegistrationResult:
+      oneOf:
+      - type: object
+        required:
+        - receipt
+        - registration
+        - state
+        properties:
+          receipt:
+            $ref: '#/components/schemas/TeamWorkerRegistrationReceipt'
+          registration:
+            $ref: '#/components/schemas/WorkerRegistrationResponse'
+          state:
+            type: string
+            enum:
+            - created
+      - type: object
+        required:
+        - receipt
+        - state
+        properties:
+          receipt:
+            $ref: '#/components/schemas/TeamWorkerRegistrationReceipt'
+          state:
+            type: string
+            enum:
+            - existing
+    TeamWorkerRegistrationScope:
+      type: object
+      required:
+      - team_id
+      - api_key_id
+      - user_id
+      properties:
+        team_id:
+          $ref: '#/components/schemas/TeamId'
+        api_key_id:
+          $ref: '#/components/schemas/ApiId'
+        user_id:
+          $ref: '#/components/schemas/UserId'
+    TeamWorkerRegistrationStatus:
+      type: string
+      enum:
+      - current
+      - deleted
+      - replaced
     Tier:
       type: string
       enum:

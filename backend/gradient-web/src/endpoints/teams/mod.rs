@@ -11,4 +11,5 @@ pub mod management;
 pub mod members;
 mod refusal;
 pub mod requests;
+pub mod worker_registration_receipts;
 pub mod workers;

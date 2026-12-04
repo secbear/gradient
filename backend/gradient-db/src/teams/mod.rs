@@ -10,6 +10,7 @@ pub mod invitations;
 pub mod mail;
 pub mod members;
 pub mod requests;
+pub mod worker_registration_receipts;
 pub mod workers;
 
 use gradient_types::*;

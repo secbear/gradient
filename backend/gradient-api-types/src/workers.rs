@@ -187,6 +187,45 @@ pub struct WorkerRegistrationResponse {
     pub nixos_configuration: String,
 }
 
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+pub struct TeamWorkerRegistrationReceipt {
+    pub request_id: uuid::Uuid,
+    pub worker_id: String,
+    pub peer_id: String,
+    pub registered_at: NaiveDateTime,
+    pub registration_status: TeamWorkerRegistrationStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamWorkerRegistrationStatus {
+    Current,
+    Deleted,
+    Replaced,
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema, utoipa::IntoParams,
+)]
+#[into_params(parameter_in = Query)]
+pub struct TeamWorkerRegistrationScope {
+    pub team_id: TeamId,
+    pub api_key_id: ApiId,
+    pub user_id: UserId,
+}
+
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TeamWorkerRegistrationResult {
+    Created {
+        receipt: TeamWorkerRegistrationReceipt,
+        registration: WorkerRegistrationResponse,
+    },
+    Existing {
+        receipt: TeamWorkerRegistrationReceipt,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WorkerInfo {
     pub id: String,

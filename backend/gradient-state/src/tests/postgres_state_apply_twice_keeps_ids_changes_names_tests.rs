@@ -9,7 +9,7 @@ use base64::{Engine, engine::general_purpose};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
 use gradient_types::*;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, IntoActiveModel, Set};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, IntoActiveModel, Set, TransactionTrait};
 use serde_json::{Value, json};
 
 struct StateFileDeclaredProjectTaskCacheUuids {
@@ -98,6 +98,130 @@ async fn apply(
         .apply(db, &config.to_string(), true)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn state_adopts_worker_row_without_rebinding_the_original_registration_receipt() {
+    use gradient_db::teams::{worker_registration_receipts, workers};
+
+    const ORIGINAL_VERIFIER: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$dGVzdA";
+    // SHA-256 of ORIGINAL_VERIFIER, not of the worker token.
+    const ORIGINAL_CREDENTIAL_FINGERPRINT: &str =
+        "e2b0689d0ab57d5c48df7d90fa2828cada203c66d950344ffc7bfa26b0def034";
+
+    let test_db = create_empty_test_postgres_database_with_built_in_admin_role_row().await;
+    let db = test_db.connection();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    let mut config = json!({
+        "users": { "owner": { "username": "admin", "name": "Admin", "email": "admin@x.io" } },
+        "teams": {
+            "a": { "name": "team-a", "display_name": "Team A" },
+            "b": { "name": "team-b", "display_name": "Team B" }
+        }
+    });
+    state
+        .apply_validated(&db, &config.to_string(), true)
+        .await
+        .unwrap();
+    let owner = test_db.rows::<EUser>().await.pop().unwrap();
+    let team_a = gradient_db::teams::by_name(&db, "team-a")
+        .await
+        .unwrap()
+        .unwrap();
+    let team_b = gradient_db::teams::by_name(&db, "team-b")
+        .await
+        .unwrap()
+        .unwrap();
+    let tx = db.begin().await.unwrap();
+    let original = workers::register(
+        &tx,
+        MTeamWorker {
+            id: TeamWorkerId::now_v7(),
+            team: team_a.id,
+            worker_id: "retained-builder".into(),
+            token_hash: ORIGINAL_VERIFIER.into(),
+            display_name: "Original builder".into(),
+            managed: false,
+            active: true,
+            created_by: Some(owner.id),
+            created_at: now(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let receipt = worker_registration_receipts::record(
+        &tx,
+        ApiId::now_v7(),
+        owner.id,
+        uuid::Uuid::now_v7(),
+        "a".repeat(64),
+        ORIGINAL_CREDENTIAL_FINGERPRINT.into(),
+        &original,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        worker_registration_receipts::with_worker_by_request(
+            &db,
+            team_a.id,
+            receipt.api_key,
+            receipt.request_id,
+        )
+        .await
+        .unwrap(),
+        Some((receipt.clone(), Some(original.clone())))
+    );
+
+    state.write(
+        "worker",
+        "retained-builder",
+        "token",
+        "replacement-worker-token",
+    );
+    config["workers"] = json!({
+        "builder": {
+            "worker_id": "retained-builder", "display_name": "Adopted builder",
+            "token_file": "k", "team": "team-b"
+        }
+    });
+    state
+        .apply_validated(&db, &config.to_string(), true)
+        .await
+        .unwrap();
+    let (frozen, adopted) = worker_registration_receipts::with_worker_by_request(
+        &db,
+        team_a.id,
+        receipt.api_key,
+        receipt.request_id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let adopted = adopted.unwrap();
+    assert_eq!(frozen, receipt);
+    assert_eq!(frozen.team, team_a.id);
+    assert_eq!(frozen.worker, Some(original.id));
+    assert_eq!(frozen.worker_id, "retained-builder");
+    assert_eq!(
+        frozen.credential_fingerprint,
+        ORIGINAL_CREDENTIAL_FINGERPRINT
+    );
+    assert_eq!(adopted.id, original.id);
+    assert_eq!(adopted.team, team_b.id);
+    assert_eq!(adopted.worker_id, original.worker_id);
+    assert!(adopted.managed);
+    assert_ne!(adopted.token_hash, original.token_hash);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The state test cannot depend on gradient-web, which depends on gradient-state."
+    )]
+    let verifies = password_auth::verify_password("replacement-worker-token", &adopted.token_hash);
+    assert!(verifies.is_ok());
+    assert!(test_db.find::<ETeam>(team_a.id).await.is_some());
+    assert!(test_db.find::<ETeam>(team_b.id).await.is_some());
+    test_db.finish().await;
 }
 
 #[tokio::test]

@@ -10,11 +10,14 @@ use super::responses::{
     WebhookResponse,
 };
 use super::scope::{Verb, WebhookOwner};
+use crate::access::recheck_team_api_key_admin_authority;
 use crate::audit::Audit;
+use crate::authorization::{TeamApiKeyAuthorisation, credential_insert_error_to_http_error};
 use crate::endpoints::tasks::DeletedResponse;
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::{OptionExt, ok_json};
+use crate::permissions::Permission;
 use crate::resource::Resource;
 use anyhow::Context;
 use axum::Json;
@@ -55,6 +58,24 @@ fn check_url(
     parse_and_check_allowed_outbound_url(url, allowlist)
         .map_err(|e| WebhookRefusal::InvalidUrl(e.to_string()))?;
     Ok(())
+}
+
+fn apply_webhook_update(row: MWebhook, body: UpdateWebhookRequest) -> AWebhook {
+    let mut active = row.into_active_model();
+    if let Some(name) = body.name {
+        active.name = Set(name);
+    }
+    if let Some(url) = body.url {
+        active.url = Set(url);
+    }
+    if let Some(events) = body.events {
+        active.events = Set(json!(events));
+    }
+    if let Some(enabled) = body.active {
+        active.active = Set(enabled);
+    }
+    active.updated_at = Set(gradient_types::now());
+    active
 }
 
 fn new_secret(config: &RuntimeConfig) -> WebResult<(String, String)> {
@@ -141,27 +162,62 @@ pub async fn create_webhook(
 
     let (secret, encrypted) = new_secret(&state.config)?;
     let now = gradient_types::now();
-    let row = gradient_db::webhooks::insert(
-        &state.web_db,
-        MWebhook {
-            id: WebhookId::now_v7(),
-            scope: owner.scope,
-            project: owner.project,
-            cache: owner.cache,
-            team: owner.team,
-            name: body.name,
-            url: body.url,
-            secret: encrypted,
-            events: json!(body.events),
-            active: body.active,
-            created_by: owner.user.id,
-            created_at: now,
-            updated_at: now,
-            last_fired_at: None,
-        },
-    )
-    .await
-    .map_err(|e| WebError::from_db_err(e, Resource::Webhook))?;
+    let webhook = MWebhook {
+        id: WebhookId::now_v7(),
+        scope: owner.scope,
+        project: owner.project,
+        cache: owner.cache,
+        team: owner.team,
+        name: body.name,
+        url: body.url,
+        secret: encrypted,
+        events: json!(body.events),
+        active: body.active,
+        created_by: owner.user.id,
+        created_at: now,
+        updated_at: now,
+        last_fired_at: None,
+    };
+    let row = if let Some(TeamApiKeyAuthorisation {
+        key,
+        fact,
+        client_ip,
+    }) = owner.team_key_authorisation.clone()
+    {
+        let user = owner.user.id;
+        let team = owner.team.ok_or_else(WebError::invalid_credentials)?;
+        gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
+            state.web_db.inner(),
+            user,
+            fact,
+            |tx| {
+                Box::pin(async move {
+                    let authorising_key = recheck_team_api_key_admin_authority(
+                        tx,
+                        user,
+                        key,
+                        team,
+                        Permission::ManageWebhooks,
+                        client_ip,
+                    )
+                    .await?;
+                    let row = gradient_db::webhooks::insert(tx, webhook)
+                        .await
+                        .map_err(|e| WebError::from_db_err(e, Resource::Webhook))?;
+                    if !authorising_key.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    Ok(row)
+                })
+            },
+        )
+        .await
+        .map_err(|e| credential_insert_error_to_http_error(e, |e| e))?
+    } else {
+        gradient_db::webhooks::insert(&state.web_db, webhook)
+            .await
+            .map_err(|e| WebError::from_db_err(e, Resource::Webhook))?
+    };
 
     audit
         .write(
@@ -220,7 +276,11 @@ pub async fn update_webhook(
     owner: WebhookOwner,
     JsonBody(body): JsonBody<UpdateWebhookRequest>,
 ) -> WebResult<Json<BaseResponse<WebhookResponse>>> {
-    let row = owned_webhook(&state.web_db, &owner).await?;
+    let legacy_row = if owner.team_key_authorisation.is_none() {
+        Some(owned_webhook(&state.web_db, &owner).await?)
+    } else {
+        None
+    };
     if let Some(url) = &body.url {
         check_url(url, state.user_supplied_url_http_client.allowlist())?;
     }
@@ -238,23 +298,56 @@ pub async fn update_webhook(
     .flatten()
     .collect();
 
-    let mut active = row.into_active_model();
-    if let Some(name) = body.name {
-        active.name = Set(name);
-    }
-    if let Some(url) = body.url {
-        active.url = Set(url);
-    }
-    if let Some(events) = body.events {
-        active.events = Set(json!(events));
-    }
-    if let Some(enabled) = body.active {
-        active.active = Set(enabled);
-    }
-    active.updated_at = Set(gradient_types::now());
-    let row = gradient_db::webhooks::update(&state.web_db, active)
+    let row = if let Some(TeamApiKeyAuthorisation {
+        key,
+        fact,
+        client_ip,
+    }) = owner.team_key_authorisation.clone()
+    {
+        let user = owner.user.id;
+        let team = owner.team.ok_or_else(WebError::invalid_credentials)?;
+        let webhook_owner = (&owner).into();
+        let id: WebhookId = owner.param("id")?;
+        gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
+            state.web_db.inner(),
+            user,
+            fact,
+            |tx| {
+                Box::pin(async move {
+                    let authorising_key = recheck_team_api_key_admin_authority(
+                        tx,
+                        user,
+                        key,
+                        team,
+                        Permission::ManageWebhooks,
+                        client_ip,
+                    )
+                    .await?;
+                    let row =
+                        gradient_db::webhooks::by_id_of_owner_for_update(tx, webhook_owner, id)
+                            .await?
+                            .or_not_found(Resource::Webhook)?;
+                    if !authorising_key.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    let row = gradient_db::webhooks::update(tx, apply_webhook_update(row, body))
+                        .await
+                        .map_err(|e| WebError::from_db_err(e, Resource::Webhook))?;
+                    if !authorising_key.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    Ok(row)
+                })
+            },
+        )
         .await
-        .map_err(|e| WebError::from_db_err(e, Resource::Webhook))?;
+        .map_err(|e| credential_insert_error_to_http_error(e, |e| e))?
+    } else {
+        let row = legacy_row.ok_or_else(WebError::invalid_credentials)?;
+        gradient_db::webhooks::update(&state.web_db, apply_webhook_update(row, body))
+            .await
+            .map_err(|e| WebError::from_db_err(e, Resource::Webhook))?
+    };
 
     audit
         .write(
@@ -280,9 +373,57 @@ pub async fn delete_webhook(
     audit: Audit,
     owner: WebhookOwner,
 ) -> WebResult<Json<BaseResponse<DeletedResponse>>> {
-    let row = owned_webhook(&state.web_db, &owner).await?;
-    let (id, name) = (row.id, row.name.clone());
-    gradient_db::webhooks::delete(&state.web_db, row).await?;
+    let (id, name) = if let Some(TeamApiKeyAuthorisation {
+        key,
+        fact,
+        client_ip,
+    }) = owner.team_key_authorisation.clone()
+    {
+        let user = owner.user.id;
+        let team = owner.team.ok_or_else(WebError::invalid_credentials)?;
+        let webhook_owner = (&owner).into();
+        let id: WebhookId = owner.param("id")?;
+        gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
+            state.web_db.inner(),
+            user,
+            fact,
+            |tx| {
+                Box::pin(async move {
+                    let authorising_key = recheck_team_api_key_admin_authority(
+                        tx,
+                        user,
+                        key,
+                        team,
+                        Permission::ManageWebhooks,
+                        client_ip,
+                    )
+                    .await?;
+                    let row =
+                        gradient_db::webhooks::by_id_of_owner_for_update(tx, webhook_owner, id)
+                            .await?
+                            .or_not_found(Resource::Webhook)?;
+                    if !authorising_key.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    let deleted = (row.id, row.name.clone());
+                    gradient_db::webhooks::delete(tx, row)
+                        .await
+                        .map_err(WebError::from)?;
+                    if !authorising_key.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    Ok(deleted)
+                })
+            },
+        )
+        .await
+        .map_err(|e| credential_insert_error_to_http_error(e, |e| e))?
+    } else {
+        let row = owned_webhook(&state.web_db, &owner).await?;
+        let deleted = (row.id, row.name.clone());
+        gradient_db::webhooks::delete(&state.web_db, row).await?;
+        deleted
+    };
     audit
         .write(
             owner.action(Verb::Delete),
@@ -307,13 +448,66 @@ pub async fn rotate_secret(
     audit: Audit,
     owner: WebhookOwner,
 ) -> WebResult<Json<BaseResponse<RotatedSecret>>> {
-    let row = owned_webhook(&state.web_db, &owner).await?;
+    let legacy_row = if owner.team_key_authorisation.is_none() {
+        Some(owned_webhook(&state.web_db, &owner).await?)
+    } else {
+        None
+    };
     let (secret, encrypted) = new_secret(&state.config)?;
-    let id = row.id;
-    let mut active = row.into_active_model();
-    active.secret = Set(encrypted);
-    active.updated_at = Set(gradient_types::now());
-    gradient_db::webhooks::update(&state.web_db, active).await?;
+    let id: WebhookId = owner.param("id")?;
+    if let Some(TeamApiKeyAuthorisation {
+        key,
+        fact,
+        client_ip,
+    }) = owner.team_key_authorisation.clone()
+    {
+        let user = owner.user.id;
+        let team = owner.team.ok_or_else(WebError::invalid_credentials)?;
+        let webhook_owner = (&owner).into();
+        gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
+            state.web_db.inner(),
+            user,
+            fact,
+            |tx| {
+                Box::pin(async move {
+                    let authorising_key = recheck_team_api_key_admin_authority(
+                        tx,
+                        user,
+                        key,
+                        team,
+                        Permission::ManageWebhooks,
+                        client_ip,
+                    )
+                    .await?;
+                    let row =
+                        gradient_db::webhooks::by_id_of_owner_for_update(tx, webhook_owner, id)
+                            .await?
+                            .or_not_found(Resource::Webhook)?;
+                    if !authorising_key.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    let mut active = row.into_active_model();
+                    active.secret = Set(encrypted);
+                    active.updated_at = Set(gradient_types::now());
+                    let row = gradient_db::webhooks::update(tx, active)
+                        .await
+                        .map_err(WebError::from)?;
+                    if !authorising_key.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    Ok(row)
+                })
+            },
+        )
+        .await
+        .map_err(|e| credential_insert_error_to_http_error(e, |e| e))?;
+    } else {
+        let row = legacy_row.ok_or_else(WebError::invalid_credentials)?;
+        let mut active = row.into_active_model();
+        active.secret = Set(encrypted);
+        active.updated_at = Set(gradient_types::now());
+        gradient_db::webhooks::update(&state.web_db, active).await?;
+    }
     audit
         .write(
             owner.action(Verb::Update),

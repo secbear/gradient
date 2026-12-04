@@ -300,8 +300,16 @@ pub async fn insert_user_account<C: ConnectionTrait>(
 #[derive(Debug, Clone)]
 pub enum VerifiedFactForSessionOrCredentialCreation {
     ExistingSignInSession(SessionId),
+    ExistingApiKey {
+        id: ApiId,
+        team: TeamId,
+        verifier: SecretString,
+    },
     PasswordHashStillEqual(String),
-    ExternalLoginLink { issuer: String, subject: String },
+    ExternalLoginLink {
+        issuer: String,
+        subject: String,
+    },
 }
 
 impl VerifiedFactForSessionOrCredentialCreation {
@@ -315,6 +323,24 @@ impl VerifiedFactForSessionOrCredentialCreation {
                 .one(tx)
                 .await?
                 .is_some_and(|session| session.is_usable_at(gradient_types::now())),
+            Self::ExistingApiKey { id, team, verifier } => {
+                if crate::teams::lock_team_row_for_key_share(tx, *team)
+                    .await?
+                    .is_none()
+                {
+                    false
+                } else {
+                    EApi::find_by_id(*id)
+                        .filter(CApi::OwnedBy.eq(user.id))
+                        .filter(CApi::Team.eq(*team))
+                        .lock_exclusive()
+                        .one(tx)
+                        .await?
+                        .is_some_and(|key| {
+                            key.is_usable_at(gradient_types::now()) && key.key == verifier.expose()
+                        })
+                }
+            }
             Self::PasswordHashStillEqual(hash) => user.password.as_ref() == Some(hash),
             Self::ExternalLoginLink { issuer, subject } => EUserIdentity::find()
                 .filter(CUserIdentity::Issuer.eq(issuer.as_str()))
@@ -707,6 +733,108 @@ mod tests {
         db.finish().await;
     }
 
+    #[tokio::test]
+    async fn api_key_authorised_worker_creation_requires_the_original_key_and_active_owner() {
+        use gradient_fixtures::{database::TestDatabase, rows};
+
+        let db = TestDatabase::create().await;
+        let connection = db.connection();
+        let owner = crate::rows::insert::<EUser, _>(&connection, rows::user())
+            .await
+            .expect("owner is inserted");
+        let team = crate::rows::insert::<ETeam, _>(&connection, rows::team())
+            .await
+            .expect("team is inserted");
+        let key = crate::rows::insert::<EApi, _>(
+            &connection,
+            MApi {
+                id: ApiId::now_v7(),
+                owned_by: owner.id,
+                name: "autoscaler".into(),
+                team: Some(team.id),
+                key: crate::api_keys::team_key_verifier(&"1".repeat(64)),
+                permission: gradient_types::permissions::Permission::ManageWorkers.bit(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("API key is inserted");
+        let insert_worker = |name: &str| {
+            let worker = MTeamWorker {
+                id: TeamWorkerId::now_v7(),
+                team: team.id,
+                worker_id: name.into(),
+                token_hash: "test-worker-hash".into(),
+                active: true,
+                ..Default::default()
+            };
+            insert_credential_after_locking_user_row_and_rechecking_authorisation(
+                &connection,
+                owner.id,
+                VerifiedFactForSessionOrCredentialCreation::ExistingApiKey {
+                    id: key.id,
+                    team: team.id,
+                    verifier: SecretString::from(key.key.clone()),
+                },
+                |tx| {
+                    Box::pin(async move { crate::rows::insert::<ETeamWorker, _>(tx, worker).await })
+                },
+            )
+        };
+        insert_worker("live")
+            .await
+            .expect("valid credential creates a worker");
+        for (verifier, revoked_at, expires_at, active, name) in [
+            (
+                crate::api_keys::team_key_verifier(&"2".repeat(64)),
+                None,
+                None,
+                true,
+                "rotated",
+            ),
+            (
+                key.key.clone(),
+                Some(gradient_types::now()),
+                None,
+                true,
+                "revoked",
+            ),
+            (
+                key.key.clone(),
+                None,
+                Some(gradient_types::now() - chrono::Duration::seconds(1)),
+                true,
+                "expired",
+            ),
+            (key.key.clone(), None, None, false, "inactive"),
+        ] {
+            let mut changed = key.clone().into_active_model();
+            changed.key = Set(verifier);
+            changed.revoked_at = Set(revoked_at);
+            changed.expires_at = Set(expires_at);
+            changed.update(&connection).await.expect("key is changed");
+            let mut changed_owner = owner.clone().into_active_model();
+            changed_owner.active = Set(active);
+            changed_owner
+                .update(&connection)
+                .await
+                .expect("owner is changed");
+            assert!(
+                matches!(insert_worker(name).await,
+                Err(InsertWithAuthorisingSessionError::AuthorisationNoLongerHoldsUnderUserRowLock)),
+                "{name}"
+            );
+        }
+        let workers: Vec<String> = db
+            .rows::<ETeamWorker>()
+            .await
+            .into_iter()
+            .map(|worker| worker.worker_id)
+            .collect();
+        assert_eq!(workers, ["live"]);
+        db.finish().await;
+    }
+
     async fn insert_session_authorised_by(
         connection: &DatabaseConnection,
         owner: UserId,
@@ -932,6 +1060,118 @@ mod tests {
                 .await
                 .is_empty()
         );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn api_key_authorised_worker_creation_waits_on_team_before_key_and_refuses_deleted_team()
+    {
+        use gradient_fixtures::{database::TestDatabase, rows};
+        use std::time::Duration;
+
+        let db = TestDatabase::create().await;
+        let connection = db.connection();
+        let owner = crate::rows::insert::<EUser, _>(&connection, rows::user())
+            .await
+            .expect("owner is inserted");
+        let team = crate::rows::insert::<ETeam, _>(&connection, rows::team())
+            .await
+            .expect("team is inserted");
+        let team_id = team.id;
+        let key = crate::rows::insert::<EApi, _>(
+            &connection,
+            MApi {
+                id: ApiId::now_v7(),
+                owned_by: owner.id,
+                name: "autoscaler".into(),
+                team: Some(team_id),
+                key: crate::api_keys::team_key_verifier(&"1".repeat(64)),
+                permission: gradient_types::permissions::Permission::ManageWorkers.bit(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("team API key is inserted");
+        let blocker = connection
+            .begin()
+            .await
+            .expect("blocker transaction starts");
+        ETeam::find_by_id(team_id)
+            .lock_exclusive()
+            .one(&blocker)
+            .await
+            .expect("team row locks")
+            .expect("team exists");
+        let worker = MTeamWorker {
+            id: TeamWorkerId::now_v7(),
+            team: team_id,
+            worker_id: "blocked-worker".into(),
+            token_hash: "test-worker-hash".into(),
+            active: true,
+            created_by: Some(owner.id),
+            ..Default::default()
+        };
+        let mut creation = Box::pin(
+            insert_credential_after_locking_user_row_and_rechecking_authorisation(
+                &connection,
+                owner.id,
+                VerifiedFactForSessionOrCredentialCreation::ExistingApiKey {
+                    id: key.id,
+                    team: team_id,
+                    verifier: SecretString::from(key.key.clone()),
+                },
+                |tx| Box::pin(async move { crate::teams::workers::register(tx, worker).await }),
+            ),
+        );
+        let parent_wait = format!(
+            "SELECT query FROM pg_stat_activity WHERE datname = '{}' \
+             AND wait_event_type = 'Lock' AND query LIKE 'SELECT %' \
+             AND query LIKE '%FROM \"team\"%' AND query LIKE '%FOR KEY SHARE%'",
+            db.name()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut creation => {
+                        panic!("creation completed before its parent-lock wait: {result:?}");
+                    }
+                    waiting = db.texts(&parent_wait) => {
+                        if !waiting.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("creation must wait on the explicit team FOR KEY SHARE query");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            EApi::find_by_id(key.id).lock_exclusive().one(&blocker),
+        )
+        .await
+        .expect("creation must not hold the API row while waiting on its team")
+        .expect("blocker locks the API row")
+        .expect("API key exists before team deletion");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            crate::teams::delete(&blocker, team)
+                .await
+                .expect("native team deletion cascades to the API key");
+            blocker.commit().await.expect("team deletion commits");
+        })
+        .await
+        .expect("team deletion must not deadlock with credential creation");
+        let refused = tokio::time::timeout(Duration::from_secs(5), creation)
+            .await
+            .expect("creation finishes once the team deletion commits");
+        assert!(matches!(
+            refused,
+            Err(InsertWithAuthorisingSessionError::AuthorisationNoLongerHoldsUnderUserRowLock)
+        ));
+        assert!(db.find::<ETeam>(team_id).await.is_none());
+        assert!(db.find::<EApi>(key.id).await.is_none());
+        assert!(db.rows::<ETeamWorker>().await.is_empty());
         db.finish().await;
     }
 }

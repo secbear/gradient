@@ -46,7 +46,7 @@ import { PermissionPickerComponent } from '@shared/ui';
 import { CreateCacheDialogComponent, dialogFormChangesSinceOpen, fieldChecks, injectCanCreateCache, injectRevealFirstInvalid, isIpNetwork, splitLines } from '@shared/forms';
 import { SettingsNavComponent } from '../settings-nav/settings-nav.component';
 
-type ScopeType = 'unrestrictedScope' | 'project' | 'cache';
+type ScopeType = 'unrestrictedScope' | 'project' | 'cache' | 'team';
 
 interface KeyFields {
   name: string;
@@ -64,9 +64,11 @@ function keyChanges(key: ApiKeyInfo, next: KeyFields): PatchApiKeyRequest {
   const patch: PatchApiKeyRequest = {};
   if (next.name !== key.name) patch.name = next.name;
   if (!sameList(next.permissions, key.permissions)) patch.permissions = next.permissions;
-  if (!sameList(next.cache_permissions, key.cache_permissions)) patch.cache_permissions = next.cache_permissions;
-  if (next.project !== (key.project ?? null)) patch.project = next.project;
-  if (next.cache !== (key.cache ?? null)) patch.cache = next.cache;
+  if (key.team == null) {
+    if (!sameList(next.cache_permissions, key.cache_permissions)) patch.cache_permissions = next.cache_permissions;
+    if (next.project !== (key.project ?? null)) patch.project = next.project;
+    if (next.cache !== (key.cache ?? null)) patch.cache = next.cache;
+  }
   if (!sameList(next.allowed_ips, key.allowed_ips ?? [])) patch.allowed_ips = next.allowed_ips;
   return patch;
 }
@@ -282,7 +284,7 @@ export class ApiKeysComponent implements OnInit {
     this.editingKey.set(key);
     this.formName = key.name;
     this.formExpiresInDays = null;
-    this.formScope = key.cache ? 'cache' : key.project ? 'project' : 'unrestrictedScope';
+    this.formScope = key.team != null ? 'team' : key.cache ? 'cache' : key.project ? 'project' : 'unrestrictedScope';
     this.formProject = key.project ?? null;
     this.formCache = key.cache ?? null;
     if (key.cache && !this.cacheOptions().some((option) => option.value === key.cache)) {
@@ -291,7 +293,7 @@ export class ApiKeysComponent implements OnInit {
     if (key.project && !this.projectOptions().some((option) => option.value === key.project)) {
       this.projectOptions.update((options) => [{ label: key.project!, value: key.project! }, ...options]);
     }
-    this.loadSignedInUserProjectPermissionsForProject(key.project ?? null);
+    if (!this.isEditingTeamKey()) this.loadSignedInUserProjectPermissionsForProject(key.project ?? null);
     this.formPermissions = this.permissionTemplate(this.availablePermissions(), key.permissions);
     this.cachePermissionCheckedById = this.permissionTemplate(this.availableCachePermissions(), key.cache_permissions);
     this.formAllowedIps = (key.allowed_ips ?? []).join('\n');
@@ -313,6 +315,10 @@ export class ApiKeysComponent implements OnInit {
   }
 
   onScopeChange(): void {
+    if (this.isEditingTeamKey()) {
+      this.formScope = 'team';
+      return;
+    }
     this.attempted.set(false);
     this.formProject = null;
     this.formCache = null;
@@ -335,13 +341,18 @@ export class ApiKeysComponent implements OnInit {
     return out;
   }
 
+  isEditingTeamKey(): boolean {
+    return this.editingKey()?.team != null;
+  }
+
   getPermissionIdsUserCanGrantForKeyBeingEdited(): readonly string[] | null {
+    if (this.isEditingTeamKey()) return null;
     if (this.formScope !== 'project' || !this.formProject) return null;
     return this.signedInUserProjectPermissionsByProjectName().get(this.formProject) ?? null;
   }
 
   selectedPermissions(): string[] {
-    if (this.formScope === 'cache') return [];
+    if (!this.isEditingTeamKey() && this.formScope === 'cache') return [];
     const grantable = this.getPermissionIdsUserCanGrantForKeyBeingEdited();
     return Object.entries(this.formPermissions)
       .filter(([id, on]) => on && (grantable?.includes(id) ?? true))
@@ -349,7 +360,7 @@ export class ApiKeysComponent implements OnInit {
   }
 
   selectedCachePermissionIds(): string[] {
-    if (this.formScope === 'project') return [];
+    if (this.isEditingTeamKey() || this.formScope === 'project') return [];
     return Object.entries(this.cachePermissionCheckedById)
       .filter(([, on]) => on)
       .map(([id]) => id);
@@ -391,11 +402,11 @@ export class ApiKeysComponent implements OnInit {
   }
 
   projectError(): string | null {
-    return this.attempted() && this.formScope === 'project' && !this.formProject ? 'Select a project.' : null;
+    return !this.isEditingTeamKey() && this.attempted() && this.formScope === 'project' && !this.formProject ? 'Select a project.' : null;
   }
 
   cacheError(): string | null {
-    return this.attempted() && this.formScope === 'cache' && !this.formCache ? 'Select a cache.' : null;
+    return !this.isEditingTeamKey() && this.attempted() && this.formScope === 'cache' && !this.formCache ? 'Select a cache.' : null;
   }
 
   permissionsError(): string | null {
@@ -558,6 +569,7 @@ export class ApiKeysComponent implements OnInit {
 
   scopeBadge(key: ApiKeyInfo): string {
     const label = (options: SelectOption[], name: string) => options.find((option) => option.value === name)?.label ?? name;
+    if (key.team != null) return `Team ${key.team}`;
     if (key.cache) return `Cache ${label(this.cacheOptions(), key.cache)}`;
     if (key.project) return label(this.projectOptions(), key.project);
     return 'Any';

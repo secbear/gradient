@@ -49,6 +49,14 @@ const managedKey: ApiKeyInfo = {
   allowed_ips: [],
 };
 
+const teamKey: ApiKeyInfo = {
+  ...unmanagedKey,
+  name: 'Autoscaler',
+  permissions: ['manageWorkers'],
+  team: 'workers',
+  cache: null,
+};
+
 let notify = { success: vi.fn(), failure: vi.fn() };
 const confirm = vi.fn();
 
@@ -402,6 +410,66 @@ describe('ApiKeysComponent - field checks', () => {
 });
 
 describe('ApiKeysComponent - edits', () => {
+  it('shows a read-only team scope without exposing team issuance or other scope controls', () => {
+    const fixture = setup([teamKey], {
+      getApiKeyPermissions: () => of({
+        available_permissions: [{ id: 'manageWorkers', mutating: true }],
+        availableCache: [{ id: 'readStore', mutating: false }],
+        server_wide_permissions: [{ id: 'createProject', mutating: true }],
+      }),
+    });
+    const component = fixture.componentInstance;
+    expect(component.scopeBadge(teamKey)).toBe('Team workers');
+    expect((fixture.nativeElement as HTMLElement).textContent).toContain('Team workers');
+    component.openEditDialog(teamKey);
+    fixture.detectChanges();
+    const scope = document.querySelector<HTMLInputElement>('#key-team')!;
+    expect(scope.value).toBe('Team workers');
+    expect(scope.readOnly).toBe(true);
+    expect(component.formScope).toBe('team');
+    expect(document.querySelector('gr-select-button')).toBeNull();
+    expect(document.querySelector('#key-project')).toBeNull();
+    expect(document.querySelector('#key-cache')).toBeNull();
+    expect(document.querySelector('[data-testid="key-cache-permissions"]')).toBeNull();
+    expect(document.querySelector('[data-testid="key-project-permissions"]')?.textContent).toContain('Team permissions');
+    expect(document.querySelector('app-permission-picker')?.textContent).not.toContain('Create project');
+
+    component.openCreateDialog();
+    fixture.detectChanges();
+    expect(document.querySelector('#key-team')).toBeNull();
+    expect(component.scopeOptions.map((option) => option.value)).toEqual(['unrestrictedScope', 'project', 'cache']);
+    expect(document.querySelector('[data-testid="key-cache-permissions"]')).not.toBeNull();
+    expect(document.querySelector('app-permission-picker')?.textContent).toContain('Create project');
+  });
+
+  it('edits a team key name, permissions and source IPs without sending pin or cache permission fields', () => {
+    const updateApiKey = vi.fn(() => of(teamKey));
+    const component = setup([teamKey], { updateApiKey }).componentInstance;
+    component.openEditDialog(teamKey);
+    component.formName = 'Worker hooks';
+    component.formPermissions = { manageWebhooks: true };
+    component.formAllowedIps = '192.0.2.0/24';
+    component.formScope = 'cache';
+    component.formProject = 'web';
+    component.formCache = 'main';
+    component.cachePermissionCheckedById = { readStore: true };
+    component.saveKey();
+    expect(updateApiKey).toHaveBeenCalledWith('k1', {
+      name: 'Worker hooks',
+      permissions: ['manageWebhooks'],
+      allowed_ips: ['192.0.2.0/24'],
+    });
+  });
+
+  it('closes an unchanged team key without a request', () => {
+    const updateApiKey = vi.fn(() => of(teamKey));
+    const component = setup([teamKey], { updateApiKey }).componentInstance;
+    component.openEditDialog(teamKey);
+    component.saveKey();
+    expect(updateApiKey).not.toHaveBeenCalled();
+    expect(component.showDialog()).toBe(false);
+  });
+
   it('sends only a changed name, so a rename keeps the scope and permissions the dialog cannot show', () => {
     const updateApiKey = vi.fn(() => of(unmanagedKey));
     const fixture = setup([unmanagedKey], { updateApiKey });
@@ -641,6 +709,44 @@ describe('ApiKeysComponent - key access', () => {
     caches: [{ name: 'main', display_name: '', permissions: ['viewCache'] }],
     create_project: true,
   };
+
+  it('shows effective team permissions without claiming public or project/cache access', () => {
+    const getApiKeyAccessibleProjectsAndCaches = vi.fn(() => of({
+      projects: [],
+      caches: [],
+      create_project: false,
+      team: { name: 'workers', display_name: 'Worker fleet', permissions: ['manageWorkers'] },
+    }));
+    const fixture = setup([{ ...teamKey, permissions: ['manageWorkers', 'manageWebhooks'] }], { getApiKeyAccessibleProjectsAndCaches });
+    buttonsByText(fixture.nativeElement, 'access')[0].click();
+    fixture.detectChanges();
+    const dialog = document.querySelector('.gr-dialog')!;
+    expect(getApiKeyAccessibleProjectsAndCaches).toHaveBeenCalledWith('k1');
+    expect(dialog.querySelector('[data-testid="key-reach-team"]')?.textContent).toContain('Team Worker fleet');
+    expect(dialog.textContent).toContain('manage workers');
+    expect(dialog.textContent).not.toContain('manage event notifications');
+    expect(dialog.textContent).toContain("owner's current team role");
+    expect(dialog.textContent).not.toContain('Any key can read public');
+    expect(dialog.querySelector('[data-testid="key-reach-projects"]')).toBeNull();
+    expect(dialog.querySelector('[data-testid="key-reach-caches"]')).toBeNull();
+    expect(dialog.querySelector('#key-reach-curl')).toBeNull();
+  });
+
+  it.each([
+    { scope: 'missing team metadata', team: undefined },
+    { scope: 'no remaining permissions', team: { name: 'workers', display_name: '', permissions: [] } },
+  ])('does not infer team access from the stored key mask with $scope', ({ team }) => {
+    const fixture = setup([teamKey], {
+      getApiKeyAccessibleProjectsAndCaches: () => of({ projects: [], caches: [], create_project: false, team }),
+    });
+    fixture.componentInstance.openApiKeyAccessDialog(teamKey);
+    fixture.detectChanges();
+    const dialog = document.querySelector('.gr-dialog')!;
+    expect(dialog.querySelector('[data-testid="key-reach-team"]')?.textContent).toContain('Team workers');
+    expect(dialog.textContent).toContain('This key currently has no access to team operations.');
+    expect(dialog.textContent).not.toContain('manage workers');
+    expect(dialog.textContent).not.toContain('Any key can read public');
+  });
 
   it('lists the projects and caches a key reaches with their permissions, the API base URL and a curl example', () => {
     const getApiKeyAccessibleProjectsAndCaches = vi.fn(() => of(reach));

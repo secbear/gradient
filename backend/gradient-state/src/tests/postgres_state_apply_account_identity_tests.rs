@@ -304,6 +304,144 @@ async fn test_apply_removed_state_superuser_with_api_key_with_delete_disabled_de
 }
 
 #[tokio::test]
+async fn state_account_removal_waits_for_credential_writer_before_reconciling_membership() {
+    use gradient_db::users::{
+        VerifiedFactForSessionOrCredentialCreation,
+        insert_credential_after_locking_user_row_and_rechecking_authorisation,
+    };
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    state.write("api", "autoscaler", "key", &"a".repeat(64));
+    state
+        .apply_validated(
+            &db,
+            r#"{
+                "users": { "alice": {
+                    "username": "alice", "name": "Alice", "email": "alice@state.io"
+                } },
+                "teams": { "workers": {
+                    "name": "workers", "display_name": "Workers",
+                    "members": [{ "user": "alice", "role": "Admin" }]
+                } },
+                "api_keys": { "autoscaler": {
+                    "name": "autoscaler", "key_file": "k", "owned_by": "alice",
+                    "team": "workers", "permissions": ["manageWorkers"]
+                } }
+            }"#,
+            true,
+        )
+        .await
+        .unwrap();
+    let owner = test_db.rows::<EUser>().await.remove(0);
+    let team = test_db.rows::<ETeam>().await.remove(0);
+    let membership = test_db.rows::<ETeamUser>().await.remove(0);
+    let key = test_db.rows::<EApi>().await.remove(0);
+    assert_eq!(owner.account_origin, AccountOrigin::DeclaredInStateFile);
+    assert!(owner.managed && owner.active);
+    assert_eq!((membership.user, membership.team), (owner.id, team.id));
+    assert_eq!(membership.source, TeamMemberSource::State);
+    assert_eq!(membership.role, TeamRole::Admin);
+    assert_eq!((key.owned_by, key.team), (owner.id, Some(team.id)));
+    assert!(key.managed);
+    assert_eq!(key.key, format!("team:{}", "a".repeat(64)));
+
+    let callback_entered = Arc::new(Notify::new());
+    let resume_callback = Arc::new(Notify::new());
+    let entered = Arc::clone(&callback_entered);
+    let resume = Arc::clone(&resume_callback);
+    let (user_id, team_id) = (owner.id, team.id);
+    let mut writer = Box::pin(
+        insert_credential_after_locking_user_row_and_rechecking_authorisation(
+            &db,
+            user_id,
+            VerifiedFactForSessionOrCredentialCreation::ExistingApiKey {
+                id: key.id,
+                team: team_id,
+                verifier: SecretString::from(key.key.clone()),
+            },
+            move |tx| {
+                Box::pin(async move {
+                    // The native factory already holds User, Team and API locks.
+                    entered.notify_one();
+                    resume.notified().await;
+                    ETeamUser::find()
+                        .filter(CTeamUser::Team.eq(team_id))
+                        .filter(CTeamUser::User.eq(user_id))
+                        .lock_shared()
+                        .one(tx)
+                        .await
+                })
+            },
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            result = &mut writer => panic!("writer finished before its membership gate: {result:?}"),
+            _ = callback_entered.notified() => {}
+        }
+    })
+    .await
+    .expect("credential writer reaches its callback with authentication locks held");
+
+    let mut removal = Box::pin(state.apply_validated(
+        &db,
+        r#"{
+            "teams": { "workers": {
+                "name": "workers", "display_name": "Workers", "members": []
+            } }
+        }"#,
+        true,
+    ));
+    let user_wait = format!(
+        "SELECT query FROM pg_stat_activity WHERE datname = '{}' \
+         AND wait_event_type = 'Lock' AND query LIKE '%FROM \"user\"%'",
+        test_db.name()
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut writer => panic!("writer finished before its membership gate: {result:?}"),
+                result = &mut removal => panic!("State finished before waiting on the writer's User lock: {result:?}"),
+                waiting = test_db.texts(&user_wait) => {
+                    if !waiting.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("State must wait on the authentication owner's User row");
+
+    resume_callback.notify_one();
+    let (writer_result, removal_result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(writer, removal)
+    })
+    .await
+    .expect("writer membership lock and State account removal must not deadlock");
+    assert_eq!(
+        writer_result
+            .expect("credential writer finishes before State reconciliation")
+            .expect("membership remains until the writer commits"),
+        membership
+    );
+    removal_result.expect("State removal finishes after the writer commits");
+    assert!(test_db.find::<EUser>(user_id).await.is_none());
+    assert!(test_db.rows::<ETeamUser>().await.is_empty());
+    assert!(test_db.rows::<EApi>().await.is_empty());
+    assert_eq!(test_db.find::<ETeam>(team_id).await.unwrap(), team);
+    test_db.finish().await;
+}
+
+#[tokio::test]
 async fn test_apply_that_fails_later_leaves_no_user_row() {
     let test_db = TestDatabase::create().await;
     let db = test_db.connection();

@@ -7,8 +7,8 @@
 use crate::access::{CacheAccess, Caller, caller_cache_mask, caller_project_mask, load_cache};
 use crate::audit::{Audit, changed_fields};
 use crate::authorization::{
-    MaybeUser, can_disconnect, credential_insert_error_to_http_error, generate_api_key,
-    hash_api_key, session_claims,
+    MaybeUser, TEAM_API_KEY_PREFIX, can_disconnect, credential_insert_error_to_http_error,
+    generate_api_key, hash_api_key, session_claims,
 };
 use crate::error::{WebError, WebResult, require_create_permission, unique_violation};
 use crate::extractors::{JsonBody, Path, Query};
@@ -18,9 +18,9 @@ use crate::lookup::require;
 use crate::permissions::{
     CachePermission, Permission, PermissionMask, available_cache_permissions,
     available_permissions, available_server_permissions, cache_mask_to_vec, cache_mask_to_wire,
-    mask_grants, mask_to_vec, mask_with_view_project_permission, parse_cache_permission_list,
-    parse_permission_list, project_permission_mask_to_wire_names, server_wide_mask,
-    superuser_permissions_mask,
+    mask_from, mask_grants, mask_to_vec, mask_with_view_project_permission,
+    parse_cache_permission_list, parse_permission_list, project_permission_mask_to_wire_names,
+    server_wide_mask, superuser_permissions_mask,
 };
 use crate::refusal::{Change, Refusal, RefusalStatus, SharedRefusal};
 use crate::resource::Resource;
@@ -39,7 +39,9 @@ use gradient_types::consts::*;
 use gradient_types::input::{validate_email, validate_username};
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
-use sea_orm::IntoActiveModel;
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter, QuerySelect,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,6 +71,10 @@ enum UserRefusal {
     UnknownProjectOrNotMember { project: String },
     #[error("API key cannot pin to both a project and a cache.")]
     PinToProjectAndCache,
+    #[error("API key cannot pin to a team and a project or cache.")]
+    PinToTeamAndOtherScope,
+    #[error("Team API key scope cannot be changed. Create a new key instead.")]
+    TeamKeyScopeImmutable,
     #[error("At least one permission is required for an API key.")]
     NoPermissionsSelected,
     #[error("Set API key expiry to at least 1 day.")]
@@ -80,7 +86,7 @@ enum UserRefusal {
     #[error("API key cannot grant project permissions that the owner does not have.")]
     GrantUnheldProjectPermissions(Vec<Permission>),
     #[error(
-        "Only keys that are not pinned to a project can have server-wide permissions (`createProject`, `readSuperuser`, `writeSuperuser`)."
+        "Only unpinned keys can have server-wide permissions (`createProject`, `readSuperuser`, `writeSuperuser`)."
     )]
     ServerWidePermissionOnPinnedKey,
     #[error("Only superusers can grant `readSuperuser` or `writeSuperuser` to an API key.")]
@@ -90,7 +96,7 @@ enum UserRefusal {
     )]
     ProjectPermissionsOnCachePinnedKey,
     #[error(
-        "Keys that are pinned to a project can't have cache permissions. Leave `cache_permissions` empty or unpin the project."
+        "Keys pinned to a project or team can't have cache permissions. Leave `cache_permissions` empty."
     )]
     CachePermissionsOnPinnedKey,
     #[error(
@@ -117,6 +123,8 @@ impl Refusal for UserRefusal {
             | Self::ProjectPermissionsOnCachePinnedKey
             | Self::CachePermissionsOnPinnedKey
             | Self::PinToProjectAndCache
+            | Self::PinToTeamAndOtherScope
+            | Self::TeamKeyScopeImmutable
             | Self::NoPermissionsSelected
             | Self::ApiKeyExpiryShorterThanOneDay
             | Self::ApiKeySecretRegenerationForRevokedOrExpiredKey
@@ -167,8 +175,15 @@ fn is_version(version: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
 
-fn api_key_info_from_api_key_row_and_pinned_names(key: MApi, pins: &PinNames) -> ApiKeyInfo {
-    ApiKeyInfo {
+fn api_key_info_from_api_key_row_and_pinned_names(
+    key: MApi,
+    pins: &PinNames,
+) -> WebResult<ApiKeyInfo> {
+    let team = key
+        .team
+        .map(|id| pins.teams.get(&id).cloned().or_not_found(Resource::Team))
+        .transpose()?;
+    Ok(ApiKeyInfo {
         id: key.id.to_string(),
         name: key.name,
         managed: key.managed,
@@ -182,12 +197,13 @@ fn api_key_info_from_api_key_row_and_pinned_names(key: MApi, pins: &PinNames) ->
             .collect(),
         project: key.project.and_then(|id| pins.projects.get(&id).cloned()),
         cache: key.cache.and_then(|id| pins.caches.get(&id).cloned()),
+        team,
         created_at: fmt_dt(key.created_at),
         last_used_at: last_used_or_none(key.last_used_at),
         expires_at: fmt_opt_dt(key.expires_at),
         revoked_at: fmt_opt_dt(key.revoked_at),
         allowed_ips: key.allowed_ips.unwrap_or_default(),
-    }
+    })
 }
 
 #[derive(Serialize, Debug, utoipa::ToSchema)]
@@ -198,10 +214,19 @@ pub struct ApiKeyVisibleProjectOrCacheWithPermissions {
 }
 
 #[derive(Serialize, Debug, utoipa::ToSchema)]
+pub struct ApiKeyVisibleTeamWithPermissions {
+    pub name: String,
+    pub display_name: String,
+    pub permissions: Vec<&'static str>,
+}
+
+#[derive(Serialize, Debug, utoipa::ToSchema)]
 pub struct ApiKeyVisibleProjectsAndCachesWithPermissionsResponse {
     pub projects: Vec<ApiKeyVisibleProjectOrCacheWithPermissions>,
     pub caches: Vec<ApiKeyVisibleProjectOrCacheWithPermissions>,
     pub create_project: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team: Option<ApiKeyVisibleTeamWithPermissions>,
 }
 
 fn build_session_info_from_login_session_row_marking_if_current(
@@ -491,14 +516,23 @@ async fn resolve_cache_pin(
 enum ApiKeyPin {
     Project(ProjectId),
     Cache(CacheId),
+    Team(TeamId),
     NotPinned,
 }
 
 impl ApiKeyPin {
-    fn of_at_most_one_of_project_id_and_cache_id(
+    fn of_at_most_one_of_project_cache_and_team_id(
         project: Option<ProjectId>,
         cache: Option<CacheId>,
+        team: Option<TeamId>,
     ) -> WebResult<Self> {
+        if let Some(team) = team {
+            return if project.is_none() && cache.is_none() {
+                Ok(Self::Team(team))
+            } else {
+                Err(UserRefusal::PinToTeamAndOtherScope.into())
+            };
+        }
         match (project, cache) {
             (Some(_), Some(_)) => Err(UserRefusal::PinToProjectAndCache.into()),
             (Some(project), None) => Ok(Self::Project(project)),
@@ -506,6 +540,69 @@ impl ApiKeyPin {
             (None, None) => Ok(Self::NotPinned),
         }
     }
+}
+
+async fn resolve_team_pin(db: &WebDb, name: Option<&str>) -> WebResult<Option<TeamId>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    if name.trim().is_empty() {
+        return Err(SharedRefusal::EmptyField("team").into());
+    }
+    Ok(Some(
+        gradient_db::teams::by_name(db, name.trim())
+            .await?
+            .or_not_found(Resource::Team)?
+            .id,
+    ))
+}
+
+async fn require_team_key_issuance_authority<C: ConnectionTrait>(
+    db: &C,
+    user: &MUser,
+    team: TeamId,
+) -> WebResult<()> {
+    if user.superuser {
+        return Ok(());
+    }
+    let membership = ETeamUser::find()
+        .filter(CTeamUser::Team.eq(team))
+        .filter(CTeamUser::User.eq(user.id))
+        .lock_shared()
+        .one(db)
+        .await?;
+    if membership.map(|membership| membership.role) != Some(TeamRole::Admin) {
+        return Err(SharedRefusal::MissingPermission.into());
+    }
+    Ok(())
+}
+
+async fn recheck_team_key_issuance_authority<C: ConnectionTrait>(
+    db: &C,
+    user: UserId,
+    team: TeamId,
+) -> WebResult<()> {
+    let user = gradient_db::lookup::by_id::<EUser, _>(db, user)
+        .await?
+        .or_not_found(Resource::User)?;
+    require_team_key_issuance_authority(db, &user, team).await
+}
+
+fn team_key_permission_mask(
+    permissions: &[String],
+    cache_permissions: &[String],
+) -> WebResult<PermissionMask> {
+    if !cache_permissions.is_empty() {
+        return Err(UserRefusal::CachePermissionsOnPinnedKey.into());
+    }
+    let mask = parse_permission_list(permissions, "GET /user/keys/permissions")?;
+    if mask == 0 {
+        return Err(UserRefusal::NoPermissionsSelected.into());
+    }
+    if mask & server_wide_mask() != 0 {
+        return Err(UserRefusal::ServerWidePermissionOnPinnedKey.into());
+    }
+    Ok(mask_with_view_project_permission(mask))
 }
 
 struct ApiKeyProjectAndCachePermissionBitmasks {
@@ -516,12 +613,14 @@ struct ApiKeyProjectAndCachePermissionBitmasks {
 struct PinNames {
     projects: HashMap<ProjectId, String>,
     caches: HashMap<CacheId, String>,
+    teams: HashMap<TeamId, String>,
 }
 
 impl PinNames {
     async fn of(db: &WebDb, keys: &[MApi]) -> WebResult<Self> {
         let project_ids: Vec<ProjectId> = keys.iter().filter_map(|k| k.project).collect();
         let cache_ids: Vec<CacheId> = keys.iter().filter_map(|k| k.cache).collect();
+        let team_ids: Vec<TeamId> = keys.iter().filter_map(|k| k.team).collect();
         Ok(Self {
             projects: by_ids::<EProject, _>(db, &project_ids)
                 .await?
@@ -532,6 +631,11 @@ impl PinNames {
                 .await?
                 .into_iter()
                 .map(|(id, cache)| (id, cache.name))
+                .collect(),
+            teams: by_ids::<ETeam, _>(db, &team_ids)
+                .await?
+                .into_iter()
+                .map(|(id, team)| (id, team.name))
                 .collect(),
         })
     }
@@ -611,7 +715,7 @@ async fn validate_api_key_permission_lists_against_pin_and_owner_grants_returnin
         ApiKeyPin::Cache(_) if !permissions.is_empty() => {
             return Err(UserRefusal::ProjectPermissionsOnCachePinnedKey.into());
         }
-        ApiKeyPin::Project(_) if !cache_permissions.is_empty() => {
+        ApiKeyPin::Project(_) | ApiKeyPin::Team(_) if !cache_permissions.is_empty() => {
             return Err(UserRefusal::CachePermissionsOnPinnedKey.into());
         }
         ApiKeyPin::Cache(cache) => (
@@ -629,6 +733,11 @@ async fn validate_api_key_permission_lists_against_pin_and_owner_grants_returnin
             .await?,
             0,
         ),
+        ApiKeyPin::Team(team) => {
+            let mask = team_key_permission_mask(permissions, cache_permissions)?;
+            require_team_key_issuance_authority(db, user, *team).await?;
+            (mask, 0)
+        }
         ApiKeyPin::NotPinned => {
             let project_mask = if permissions.is_empty() {
                 0
@@ -695,7 +804,7 @@ pub async fn get_keys(
     let infos: Vec<ApiKeyInfo> = api_keys
         .into_iter()
         .map(|k| api_key_info_from_api_key_row_and_pinned_names(k, &pins))
-        .collect();
+        .collect::<WebResult<_>>()?;
 
     Ok(ok_json(infos))
 }
@@ -706,7 +815,7 @@ pub async fn get_keys(
     operation_id = "getUserKeyReach",
     tag = "user",
     summary = "List what an API key can reach",
-    description = "Projects and caches that the API key can access appear in the list, with the key permissions for each resource. Unpinned keys with cache permissions list all caches that include a role for the owner. Key permissions cannot exceed the current roles of the owner. Changes to the owner roles can change the list. `create_project` is true if the key can call `PUT /projects`. All keys can still read public projects and public caches. These items don't appear in the list.",
+    description = "Projects and caches that the API key can access appear in the list, with the key permissions for each resource. Unpinned keys with cache permissions list all caches that include a role for the owner. Key permissions cannot exceed the current roles of the owner. Changes to the owner roles can change the list. `create_project` is true if the key can call `PUT /projects`. Ordinary keys can still read public projects and public caches. These items don't appear in the list. Team keys report only their pinned team and permissions allowed by the owner's current membership.",
     params(("api_id" = ApiId, Path)),
     responses((status = OK, description = "Projects and caches the key can reach", body = ApiKeyVisibleProjectsAndCachesWithPermissionsResponse), WebError)
 )]
@@ -718,6 +827,34 @@ pub async fn get_key_visible_projects_and_caches_with_permissions(
     let api_key = require::<EApi>(&state.web_db, api_id).await?;
     if api_key.owned_by != user.id {
         return Err(WebError::not_found(Resource::ApiKey));
+    }
+
+    if let Some(team_id) = api_key.team {
+        let team = gradient_db::lookup::by_id::<ETeam, _>(&state.web_db, team_id)
+            .await?
+            .or_not_found(Resource::Team)?;
+        let role = gradient_db::teams::team_role_of(&state.web_db, team_id, user.id).await?;
+        let allowed = match (api_key.is_usable_at(gradient_types::now()), role) {
+            (false, _) => 0,
+            (true, Some(TeamRole::Admin)) => {
+                mask_from(&[Permission::ManageWorkers, Permission::ManageWebhooks])
+            }
+            (true, Some(TeamRole::Member)) => Permission::ManageWorkers.bit(),
+            (true, None) => 0,
+        };
+        let permissions = project_permission_mask_to_wire_names(api_key.permission & allowed);
+        return Ok(ok_json(
+            ApiKeyVisibleProjectsAndCachesWithPermissionsResponse {
+                projects: Vec::new(),
+                caches: Vec::new(),
+                create_project: false,
+                team: Some(ApiKeyVisibleTeamWithPermissions {
+                    name: team.name,
+                    display_name: team.display_name,
+                    permissions,
+                }),
+            },
+        ));
     }
 
     if let Some(cache_id) = api_key.cache {
@@ -738,6 +875,7 @@ pub async fn get_key_visible_projects_and_caches_with_permissions(
                 projects: Vec::new(),
                 caches,
                 create_project: false,
+                team: None,
             },
         ));
     }
@@ -777,6 +915,7 @@ pub async fn get_key_visible_projects_and_caches_with_permissions(
             projects,
             caches,
             create_project,
+            team: None,
         },
     ))
 }
@@ -810,7 +949,7 @@ async fn list_reachable_caches_for_unpinned_api_key(
     operation_id = "createUserKey",
     tag = "user",
     summary = "Create API key",
-    description = "Create a new API key. The caller can get the full key (with the `GRAD` prefix) once. A second request can't retrieve that key. Use this value as `Authorization: Bearer GRAD<key>`. Pass `expires_in_days` to expire the key automatically. Omit this field to create a key with no expiry. Project and server-wide permissions go in `permissions`. Cache permissions go in `cache_permissions`. A key pinned to a project can hold only `permissions`. A key pinned to a cache can hold only `cache_permissions`. An unpinned key can hold both. No key can exceed the permissions of its owner. A key pinned to a project or cache can grant only the caller's permissions at that location. A caller in a project subscribed to a cache is a read-only member of that cache. That caller can create a read-only key for the cache. Grant `viewProject` to all keys with project permissions. Use `createProject` only for unpinned keys with an owner who can create projects. Only unpinned keys with a superuser owner use `readSuperuser` and `writeSuperuser`. The first can let the key use the owner's superuser permissions on GET, HEAD, and OPTIONS requests. The second can let the key use those permissions on all other requests.",
+    description = "Create a new API key. The caller receives the full token once: `GRAD` for ordinary keys or `GTEAM` for team keys. Pass `expires_in_days` to expire the key automatically; omit it for no expiry. Project and server-wide permissions go in `permissions`; cache permissions go in `cache_permissions`. Project pins allow only project permissions, cache pins only cache permissions, and unpinned keys can hold both. A team pin requires team Admin or a native superuser and cannot be combined with project/cache pins, cache permissions, or server-wide permissions. Pins and permissions remain bounded by the owner's authority. Project permissions include `viewProject`. Only unpinned keys may use `createProject`, `readSuperuser`, or `writeSuperuser`; the latter two require a superuser owner and apply to read and write HTTP methods respectively.",
     request_body = CreateApiKeyRequest,
     responses((status = OK, description = "New API key", body = String, content_type = "application/json"), WebError)
 )]
@@ -824,6 +963,9 @@ pub async fn post_keys(
     let db = state.db();
     if body.cache.is_some() && body.project.is_some() {
         return Err(UserRefusal::PinToProjectAndCache.into());
+    }
+    if body.team.is_some() && (body.project.is_some() || body.cache.is_some()) {
+        return Err(UserRefusal::PinToTeamAndOtherScope.into());
     }
     if body.expires_in_days == Some(0) {
         return Err(UserRefusal::ApiKeyExpiryShorterThanOneDay.into());
@@ -844,7 +986,9 @@ pub async fn post_keys(
 
     let cache_pin = resolve_cache_pin(&db, &user, body.cache.clone()).await?;
     let project_pin = resolve_project_pin(&db, user.id, body.project.clone()).await?;
-    let pin = ApiKeyPin::of_at_most_one_of_project_id_and_cache_id(project_pin, cache_pin)?;
+    let team_pin = resolve_team_pin(&state.web_db, body.team.as_deref()).await?;
+    let pin =
+        ApiKeyPin::of_at_most_one_of_project_cache_and_team_id(project_pin, cache_pin, team_pin)?;
     let masks =
         validate_api_key_permission_lists_against_pin_and_owner_grants_returning_stored_bitmasks(
             &state.web_db,
@@ -858,11 +1002,16 @@ pub async fn post_keys(
 
     let allowed_ips = normalize_allowed_ips(body.allowed_ips.clone())?;
     let raw_key = generate_api_key();
+    let key_hash = hash_api_key(&raw_key);
     let api_key = MApi {
         id: ApiId::now_v7(),
         owned_by: user.id,
         name: body.name.clone(),
-        key: hash_api_key(&raw_key),
+        key: if team_pin.is_some() {
+            gradient_db::api_keys::team_key_verifier(&key_hash)
+        } else {
+            key_hash
+        },
         last_used_at: *NULL_TIME,
         created_at: gradient_types::now(),
         expires_at,
@@ -870,10 +1019,12 @@ pub async fn post_keys(
         cache_permission: masks.cache_permission_bitmask,
         project: project_pin,
         cache: cache_pin,
+        team: team_pin,
         allowed_ips,
         ..Default::default()
     };
 
+    let user_id = user.id;
     let inserted =
         gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
             state.web_db.inner(),
@@ -881,21 +1032,41 @@ pub async fn post_keys(
             gradient_db::users::VerifiedFactForSessionOrCredentialCreation::ExistingSignInSession(
                 session.id,
             ),
-            |tx| Box::pin(async move { gradient_db::rows::insert::<EApi, _>(tx, api_key).await }),
+            |tx| {
+                Box::pin(async move {
+                    if let Some(team) = team_pin {
+                        gradient_db::teams::lock_team_row_for_key_share(tx, team)
+                            .await?
+                            .or_not_found(Resource::Team)?;
+                        recheck_team_key_issuance_authority(tx, user_id, team).await?;
+                    }
+                    gradient_db::rows::insert::<EApi, _>(tx, api_key)
+                        .await
+                        .map_err(|e| WebError::from_db_err(e, Resource::ApiKeyName))
+                })
+            },
         )
         .await
-        .map_err(|e| {
-            credential_insert_error_to_http_error(e, |e| {
-                WebError::from_db_err(e, Resource::ApiKeyName)
-            })
-        })?;
+        .map_err(|e| credential_insert_error_to_http_error(e, |e| e))?;
 
-    audit.write(Action::ApiKeyCreate, EventOwner::default(), serde_json::json!({ "api_key_id": inserted.id.to_string(), "name": body.name, "expires_in_days": body.expires_in_days, "permissions_mask": masks.project_and_server_permission_bitmask, "cache_permissions_mask": masks.cache_permission_bitmask, "project_id": project_pin.map(|id| id.to_string()), "cache_id": cache_pin.map(|id| id.to_string()), }))
-    .await;
+    let mut metadata = serde_json::json!({ "api_key_id": inserted.id.to_string(), "name": body.name, "expires_in_days": body.expires_in_days, "permissions_mask": masks.project_and_server_permission_bitmask, "cache_permissions_mask": masks.cache_permission_bitmask, "project_id": project_pin.map(|id| id.to_string()), "cache_id": cache_pin.map(|id| id.to_string()), });
+    if let Some(team) = team_pin {
+        metadata["team_id"] = serde_json::json!(team.to_string());
+    }
+    audit
+        .write(Action::ApiKeyCreate, EventOwner::default(), metadata)
+        .await;
 
     Ok(Json(BaseResponse {
         error: false,
-        message: format!("GRAD{}", raw_key),
+        message: format!(
+            "{}{raw_key}",
+            if team_pin.is_some() {
+                TEAM_API_KEY_PREFIX
+            } else {
+                "GRAD"
+            }
+        ),
     }))
 }
 
@@ -905,7 +1076,7 @@ pub async fn post_keys(
     operation_id = "patchUserKey",
     tag = "user",
     summary = "Update an API key's configurable options",
-    description = "Edit key name, permissions and pins in place. New `permissions` and `cache_permissions` lists replace existing lists completely. Omitted lists stay unchanged. Pin changes to cache clear project permissions. Pin changes to project clear cache permissions. A key can't set pins to both project and cache. A pinned key can keep only a subset of caller permissions for that project or cache. State-managed keys stay read-only. Calls that use API key auth can't reach this endpoint. Use a session instead.",
+    description = "Edit key name, permissions and pins in place. New `permissions` and `cache_permissions` lists replace existing lists completely. Omitted lists stay unchanged. Pin changes to cache clear project permissions. Pin changes to project clear cache permissions. A key can't set pins to both project and cache. A pinned key can keep only a subset of caller permissions for that project or cache. Team scope cannot be supplied or changed, including null; create a new key instead. Team keys permit name, resource-permission and IP edits by team Admins or native superusers, but no project/cache repinning or cache rights. State-managed keys stay read-only. Calls that use API key auth can't reach this endpoint. Use a session instead.",
     params(("api_id" = ApiId, Path)),
     request_body = PatchApiKeyRequest,
     responses((status = OK, description = "Updated key", body = ApiKeyInfo), WebError)
@@ -914,6 +1085,7 @@ pub async fn patch_key(
     state: State<Arc<ServerState>>,
     audit: Audit,
     Extension(user): Extension<MUser>,
+    Extension(session): Extension<MSession>,
     Path(api_id): Path<ApiId>,
     JsonBody(body): JsonBody<PatchApiKeyRequest>,
 ) -> WebResult<Json<BaseResponse<ApiKeyInfo>>> {
@@ -924,6 +1096,71 @@ pub async fn patch_key(
     }
     if api_key.managed {
         return Err(SharedRefusal::StateManaged(Change::Modify, Resource::ApiKey).into());
+    }
+    if body.team.is_some()
+        || (api_key.team.is_some() && (body.project.is_some() || body.cache.is_some()))
+    {
+        return Err(UserRefusal::TeamKeyScopeImmutable.into());
+    }
+    if let Some(team_pin) = api_key.team {
+        let user_id = user.id;
+        let (previous, updated) = gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
+            state.web_db.inner(),
+            user_id,
+            gradient_db::users::VerifiedFactForSessionOrCredentialCreation::ExistingSignInSession(session.id),
+            |tx| Box::pin(async move {
+                gradient_db::teams::lock_team_row_for_key_share(tx, team_pin)
+                    .await?.or_not_found(Resource::Team)?;
+                let current = EApi::find_by_id(api_id).lock_exclusive().one(tx).await?
+                    .or_not_found(Resource::ApiKey)?;
+                if current.owned_by != user_id {
+                    return Err(WebError::not_found(Resource::ApiKey));
+                }
+                if current.managed {
+                    return Err(SharedRefusal::StateManaged(Change::Modify, Resource::ApiKey).into());
+                }
+                if current.team != Some(team_pin) {
+                    return Err(UserRefusal::TeamKeyScopeImmutable.into());
+                }
+                let user = gradient_db::lookup::by_id::<EUser, _>(tx, user_id).await?
+                    .or_not_found(Resource::User)?;
+                let previous = current.clone();
+                let mut active = current.into_active_model();
+                if let Some(name) = body.name {
+                    if name.trim().is_empty() {
+                        return Err(SharedRefusal::EmptyField("name").into());
+                    }
+                    if name != previous.name && gradient_db::api_keys::other_with_name(tx, user_id, &name, api_id).await?.is_some() {
+                        return Err(WebError::already_exists(Resource::ApiKeyName));
+                    }
+                    active.name = Set(name);
+                }
+                if body.permissions.is_some() || body.cache_permissions.is_some() {
+                    let permissions = body.permissions.unwrap_or_else(|| project_permission_mask_to_wire_names(previous.permission)
+                        .into_iter().map(str::to_string).collect());
+                    let mask = team_key_permission_mask(&permissions, &body.cache_permissions.unwrap_or_default())?;
+                    active.permission = Set(mask);
+                    active.cache_permission = Set(0);
+                }
+                if let Some(canon) = normalize_allowed_ips(body.allowed_ips)? {
+                    active.allowed_ips = Set(if canon.is_empty() { None } else { Some(canon) });
+                }
+                require_team_key_issuance_authority(tx, &user, team_pin).await?;
+                let updated = gradient_db::rows::update::<EApi, _>(tx, active).await
+                    .map_err(|e| WebError::from_db_err(e, Resource::ApiKeyName))?;
+                Ok::<_, WebError>((previous, updated))
+            }),
+        ).await.map_err(|e| credential_insert_error_to_http_error(e, |e| e))?;
+        audit.write(Action::ApiKeyUpdate, EventOwner::default(), serde_json::json!({
+            "api_key_id": api_id.to_string(), "previous_name": previous.name, "new_name": updated.name,
+            "previous_permissions_mask": previous.permission, "new_permissions_mask": updated.permission,
+            "previous_cache_permissions_mask": previous.cache_permission, "new_cache_permissions_mask": updated.cache_permission,
+            "team_id": team_pin.to_string()
+        })).await;
+        let pins = PinNames::of(&state.web_db, std::slice::from_ref(&updated)).await?;
+        return Ok(ok_json(api_key_info_from_api_key_row_and_pinned_names(
+            updated, &pins,
+        )?));
     }
 
     let previous_mask = api_key.permission;
@@ -955,7 +1192,7 @@ pub async fn patch_key(
         Some(name) => resolve_cache_pin(&db, &user, name).await?,
         None => previous_cache,
     };
-    let pin = ApiKeyPin::of_at_most_one_of_project_id_and_cache_id(new_project, new_cache)?;
+    let pin = ApiKeyPin::of_at_most_one_of_project_cache_and_team_id(new_project, new_cache, None)?;
     let mut new_mask = previous_mask;
     let mut new_cache_mask = previous_cache_mask;
     if body.permissions.is_some()
@@ -971,7 +1208,7 @@ pub async fn patch_key(
                 .collect(),
         });
         let cache_permissions = body.cache_permissions.unwrap_or_else(|| match pin {
-            ApiKeyPin::Project(_) => Vec::new(),
+            ApiKeyPin::Project(_) | ApiKeyPin::Team(_) => Vec::new(),
             _ => cache_mask_to_wire(previous_cache_mask)
                 .into_iter()
                 .map(str::to_string)
@@ -998,9 +1235,17 @@ pub async fn patch_key(
         active.allowed_ips = Set(if canon.is_empty() { None } else { Some(canon) });
     }
 
-    let updated = gradient_db::rows::update::<EApi, _>(&state.web_db, active)
-        .await
-        .map_err(|e| WebError::from_db_err(e, Resource::ApiKeyName))?;
+    let updated = gradient_db::rows::update_where::<EApi, _>(
+        &state.web_db,
+        active,
+        Condition::all()
+            .add(CApi::Managed.eq(false))
+            .add(CApi::Team.is_null())
+            .add(CApi::OwnedBy.eq(user.id)),
+    )
+    .await
+    .map_err(|e| WebError::from_db_err(e, Resource::ApiKeyName))?
+    .or_not_found(Resource::ApiKey)?;
 
     audit.write(Action::ApiKeyUpdate, EventOwner::default(), serde_json::json!({ "api_key_id": api_id.to_string(), "previous_name": previous_name, "new_name": updated.name, "previous_permissions_mask": previous_mask, "new_permissions_mask": new_mask, "previous_cache_permissions_mask": previous_cache_mask, "new_cache_permissions_mask": new_cache_mask, "previous_project_id": previous_project.map(|i| i.to_string()), "new_project_id": new_project.map(|i| i.to_string()), "previous_cache_id": previous_cache.map(|i| i.to_string()), "new_cache_id": new_cache.map(|i| i.to_string()), }))
     .await;
@@ -1008,7 +1253,7 @@ pub async fn patch_key(
     let pins = PinNames::of(&state.web_db, std::slice::from_ref(&updated)).await?;
     Ok(ok_json(api_key_info_from_api_key_row_and_pinned_names(
         updated, &pins,
-    )))
+    )?))
 }
 
 #[utoipa::path(
@@ -1101,7 +1346,7 @@ pub async fn post_key_revoke(
     operation_id = "regenerateUserKey",
     tag = "user",
     summary = "Regenerate an API key",
-    description = "Replace the key secret. The name, permissions, pins, allowed IPs and expiry stay the same. Requests with the old secret fail right away. Clients receive the new full key (with the ``GRAD`` prefix) one time. Requests to regenerate revoked keys, expired keys or state-managed keys fail. Calls that use API key authentication cannot reach this endpoint. Use a session instead.",
+    description = "Replace the key secret. The name, permissions, pins, allowed IPs and expiry stay the same. Requests with the old secret fail right away. Clients receive the new full key once, with its existing `GRAD` or `GTEAM` prefix. Team keys require team Admin or a native superuser. Requests to regenerate revoked keys, expired keys or state-managed keys fail. Calls that use API key authentication cannot reach this endpoint. Use a session instead.",
     params(("api_id" = ApiId, Path)),
     responses((status = OK, description = "New API key", body = String, content_type = "application/json"), WebError)
 )]
@@ -1122,9 +1367,19 @@ pub async fn post_key_regenerate(
     if !api_key.is_usable_at(gradient_types::now()) {
         return Err(UserRefusal::ApiKeySecretRegenerationForRevokedOrExpiredKey.into());
     }
+    let team_pin = api_key.team;
+    if let Some(team) = team_pin {
+        require_team_key_issuance_authority(&state.web_db, &user, team).await?;
+    }
 
     let raw_key = generate_api_key();
-    let key_hash = hash_api_key(&raw_key);
+    let hash = hash_api_key(&raw_key);
+    let key_hash = if team_pin.is_some() {
+        gradient_db::api_keys::team_key_verifier(&hash)
+    } else {
+        hash
+    };
+    let user_id = user.id;
     gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
         state.web_db.inner(),
         user.id,
@@ -1133,15 +1388,46 @@ pub async fn post_key_regenerate(
         ),
         |tx| {
             Box::pin(async move {
+                if let Some(team) = team_pin {
+                    gradient_db::teams::lock_team_row_for_key_share(tx, team)
+                        .await?
+                        .or_not_found(Resource::Team)?;
+                }
+                let api_key = EApi::find_by_id(api_key.id)
+                    .lock_exclusive()
+                    .one(tx)
+                    .await?
+                    .or_not_found(Resource::ApiKey)?;
+                if api_key.owned_by != user_id {
+                    return Err(WebError::not_found(Resource::ApiKey));
+                }
+                if api_key.managed {
+                    return Err(
+                        SharedRefusal::StateManaged(Change::Modify, Resource::ApiKey).into(),
+                    );
+                }
+                if !api_key.is_usable_at(gradient_types::now()) {
+                    return Err(UserRefusal::ApiKeySecretRegenerationForRevokedOrExpiredKey.into());
+                }
+                if api_key.team != team_pin {
+                    return Err(UserRefusal::TeamKeyScopeImmutable.into());
+                }
+                if let Some(team) = team_pin {
+                    recheck_team_key_issuance_authority(tx, user_id, team).await?;
+                }
+                if !api_key.is_usable_at(gradient_types::now()) {
+                    return Err(UserRefusal::ApiKeySecretRegenerationForRevokedOrExpiredKey.into());
+                }
                 gradient_db::api_keys::set_api_key_secret_hash_and_clear_last_used_at(
                     tx, api_key, key_hash,
                 )
                 .await
+                .map_err(WebError::from)
             })
         },
     )
     .await
-    .map_err(|e| credential_insert_error_to_http_error(e, WebError::from))?;
+    .map_err(|e| credential_insert_error_to_http_error(e, |e| e))?;
 
     audit
         .write(
@@ -1151,7 +1437,14 @@ pub async fn post_key_regenerate(
         )
         .await;
 
-    Ok(ok_json(format!("GRAD{raw_key}")))
+    Ok(ok_json(format!(
+        "{}{raw_key}",
+        if team_pin.is_some() {
+            TEAM_API_KEY_PREFIX
+        } else {
+            "GRAD"
+        }
+    )))
 }
 
 type PaginatedSessionInfo = Paginated<SessionInfo>;
@@ -1426,9 +1719,10 @@ mod tests {
         let pins = PinNames {
             projects: Default::default(),
             caches: [(cache, "nix-cache".to_string())].into(),
+            teams: Default::default(),
         };
 
-        let info = api_key_info_from_api_key_row_and_pinned_names(key, &pins);
+        let info = api_key_info_from_api_key_row_and_pinned_names(key, &pins).unwrap();
 
         assert_eq!(info.cache.as_deref(), Some("nix-cache"));
         assert_eq!(info.project, None);

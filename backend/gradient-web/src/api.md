@@ -10,7 +10,10 @@ Most endpoints require authentication. Three methods are accepted:
 |---|---|---|
 | JWT (cookie) | `jwt_token` httpOnly cookie | Set automatically on login |
 | JWT (header) | `Authorization: Bearer <token>` | `POST /auth/basic/login` or OIDC flow |
-| API Key | `Authorization: Bearer GRAD<key>` | `POST /user/keys` |
+| API Key | `Authorization: Bearer <full-key>` | `POST /user/keys` |
+
+Use the full returned key: `GRAD` for ordinary keys or `GTEAM` for team keys.
+Team keys reach only their pinned team's identity, workers, demand and webhooks.
 
 Cookie auth is the default for browser clients - the `jwt_token` cookie is set
 by the login and OIDC-callback endpoints and cleared on logout. The

@@ -12,8 +12,17 @@ use axum::http::Method;
 use gradient_db::exec_jobs::tokens::ResolvedJobToken;
 use gradient_types::ids::CacheId;
 use gradient_types::{
-    ApiId, ExecJobAttemptId, ExecJobId, MSession, MUser, ProjectId, TaskId, UserId,
+    ApiId, ExecJobAttemptId, ExecJobId, MSession, MUser, ProjectId, TaskId, TeamId, UserId,
 };
+
+pub const TEAM_API_KEY_PREFIX: &str = "GTEAM";
+
+#[derive(Clone, Debug)]
+pub(crate) struct TeamApiKeyAuthorisation {
+    pub key: ApiId,
+    pub fact: gradient_db::users::VerifiedFactForSessionOrCredentialCreation,
+    pub client_ip: std::net::IpAddr,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiKeyContext {
@@ -21,6 +30,7 @@ pub struct ApiKeyContext {
     pub cache_permission_mask: PermissionMask,
     pub project: Option<ProjectId>,
     pub cache_pin: Option<CacheId>,
+    pub team_pin: Option<TeamId>,
     pub allowed_ips: Vec<String>,
     pub job_binding: Option<JobTokenTaskAndExecJobIds>,
 }
@@ -49,12 +59,16 @@ impl ApiKeyContext {
     }
 
     pub fn unpinned_key_has_superuser_permission(&self, permission: Permission) -> bool {
-        self.project.is_none() && self.cache_pin.is_none() && mask_grants(self.mask, permission)
+        self.project.is_none()
+            && self.cache_pin.is_none()
+            && self.team_pin.is_none()
+            && mask_grants(self.mask, permission)
     }
 
     pub fn may_create_projects(&self) -> bool {
         self.project.is_none()
             && self.cache_pin.is_none()
+            && self.team_pin.is_none()
             && mask_grants(self.mask, Permission::CreateProject)
     }
 }
@@ -213,6 +227,7 @@ mod tests {
             cache_permission_mask: 0,
             project: None,
             cache_pin: None,
+            team_pin: None,
             allowed_ips: Vec::new(),
             job_binding: None,
         }
@@ -292,6 +307,13 @@ mod tests {
     #[test]
     fn pinned_api_key_loses_superuser_even_with_use_superuser_rights() {
         for method in [Method::GET, Method::POST] {
+            assert!(!keeps_superuser(
+                ApiKeyContext {
+                    team_pin: Some(TeamId::now_v7()),
+                    ..full_key()
+                },
+                method.clone(),
+            ));
             assert!(!keeps_superuser(
                 ApiKeyContext {
                     cache_pin: Some(CacheId::now_v7()),

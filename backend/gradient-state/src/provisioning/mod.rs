@@ -10,7 +10,10 @@ mod lookups;
 mod reconciliation;
 
 use crate::config::StateConfiguration;
-use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
+};
 use std::path::Path;
 
 pub(crate) use credentials::{
@@ -45,6 +48,7 @@ pub(super) async fn apply_state_to_database(
         user_url_destination_allowlist,
     };
 
+    app.lock_authentication_rows_before_reconciliation().await?;
     app.apply_users(&config.users).await?;
     // Teams must exist before projects, for their new-project grants (the local worker's `server`).
     let team_ids = app.apply_teams(&config.teams).await?;
@@ -77,4 +81,42 @@ struct StateApplicator<'a> {
     credentials_dir: &'a Path,
     email_enabled: bool,
     user_url_destination_allowlist: &'a gradient_util::http_validation::UserUrlDestinationAllowlist,
+}
+
+impl StateApplicator<'_> {
+    async fn lock_authentication_rows_before_reconciliation(&self) -> Result<(), DynError> {
+        use gradient_entity::{api, team_user, user};
+        use gradient_types::{AccountOrigin, TeamMemberSource, UserId};
+
+        let key_owners = api::Entity::find()
+            .select_only()
+            .column(api::Column::OwnedBy)
+            .filter(api::Column::Managed.eq(true))
+            .into_query();
+        let members = team_user::Entity::find()
+            .select_only()
+            .column(team_user::Column::User)
+            .filter(team_user::Column::Source.eq(TeamMemberSource::State))
+            .into_query();
+        // State and live credential writes lock users before their authentication children.
+        user::Entity::find()
+            .select_only()
+            .column(user::Column::Id)
+            .filter(
+                Condition::any()
+                    .add(
+                        Condition::all().add(user::Column::Managed.eq(true)).add(
+                            user::Column::AccountOrigin.eq(AccountOrigin::DeclaredInStateFile),
+                        ),
+                    )
+                    .add(user::Column::Id.in_subquery(key_owners))
+                    .add(user::Column::Id.in_subquery(members)),
+            )
+            .order_by_asc(user::Column::Id)
+            .lock_exclusive()
+            .into_tuple::<UserId>()
+            .all(self.db)
+            .await?;
+        Ok(())
+    }
 }

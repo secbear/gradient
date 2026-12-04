@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradient API
-  description: |-
+  description: |
     Gradient is a Nix-based Continuous Integration system. It evaluates Nix flakes,
     schedules derivation builds across remote machines, and exposes build artefacts
     through an integrated binary cache.
@@ -14,7 +14,10 @@ info:
     |---|---|---|
     | JWT (cookie) | `jwt_token` httpOnly cookie | Set automatically on login |
     | JWT (header) | `Authorization: Bearer <token>` | `POST /auth/basic/login` or OIDC flow |
-    | API Key | `Authorization: Bearer GRAD<key>` | `POST /user/keys` |
+    | API Key | `Authorization: Bearer <full-key>` | `POST /user/keys` |
+
+    Use the full returned key: `GRAD` for ordinary keys or `GTEAM` for team keys.
+    Team keys reach only their pinned team's identity, workers, demand and webhooks.
 
     Cookie auth is the default for browser clients - the `jwt_token` cookie is set
     by the login and OIDC-callback endpoints and cleared on logout. The
@@ -14552,7 +14555,7 @@ paths:
       tags:
       - user
       summary: Create API key
-      description: 'Create a new API key. The caller can get the full key (with the `GRAD` prefix) once. A second request can''t retrieve that key. Use this value as `Authorization: Bearer GRAD<key>`. Pass `expires_in_days` to expire the key automatically. Omit this field to create a key with no expiry. Project and server-wide permissions go in `permissions`. Cache permissions go in `cache_permissions`. A key pinned to a project can hold only `permissions`. A key pinned to a cache can hold only `cache_permissions`. An unpinned key can hold both. No key can exceed the permissions of its owner. A key pinned to a project or cache can grant only the caller''s permissions at that location. A caller in a project subscribed to a cache is a read-only member of that cache. That caller can create a read-only key for the cache. Grant `viewProject` to all keys with project permissions. Use `createProject` only for unpinned keys with an owner who can create projects. Only unpinned keys with a superuser owner use `readSuperuser` and `writeSuperuser`. The first can let the key use the owner''s superuser permissions on GET, HEAD, and OPTIONS requests. The second can let the key use those permissions on all other requests.'
+      description: 'Create a new API key. The caller receives the full token once: `GRAD` for ordinary keys or `GTEAM` for team keys. Pass `expires_in_days` to expire the key automatically; omit it for no expiry. Project and server-wide permissions go in `permissions`; cache permissions go in `cache_permissions`. Project pins allow only project permissions, cache pins only cache permissions, and unpinned keys can hold both. A team pin requires team Admin or a native superuser and cannot be combined with project/cache pins, cache permissions, or server-wide permissions. Pins and permissions remain bounded by the owner''s authority. Project permissions include `viewProject`. Only unpinned keys may use `createProject`, `readSuperuser`, or `writeSuperuser`; the latter two require a superuser owner and apply to read and write HTTP methods respectively.'
       operationId: createUserKey
       requestBody:
         content:
@@ -14643,7 +14646,7 @@ paths:
       tags:
       - user
       summary: Update an API key's configurable options
-      description: Edit key name, permissions and pins in place. New `permissions` and `cache_permissions` lists replace existing lists completely. Omitted lists stay unchanged. Pin changes to cache clear project permissions. Pin changes to project clear cache permissions. A key can't set pins to both project and cache. A pinned key can keep only a subset of caller permissions for that project or cache. State-managed keys stay read-only. Calls that use API key auth can't reach this endpoint. Use a session instead.
+      description: Edit key name, permissions and pins in place. New `permissions` and `cache_permissions` lists replace existing lists completely. Omitted lists stay unchanged. Pin changes to cache clear project permissions. Pin changes to project clear cache permissions. A key can't set pins to both project and cache. A pinned key can keep only a subset of caller permissions for that project or cache. Team scope cannot be supplied or changed, including null; create a new key instead. Team keys permit name, resource-permission and IP edits by team Admins or native superusers, but no project/cache repinning or cache rights. State-managed keys stay read-only. Calls that use API key auth can't reach this endpoint. Use a session instead.
       operationId: patchUserKey
       parameters:
       - name: api_id
@@ -14681,7 +14684,7 @@ paths:
       tags:
       - user
       summary: List what an API key can reach
-      description: Projects and caches that the API key can access appear in the list, with the key permissions for each resource. Unpinned keys with cache permissions list all caches that include a role for the owner. Key permissions cannot exceed the current roles of the owner. Changes to the owner roles can change the list. `create_project` is true if the key can call `PUT /projects`. All keys can still read public projects and public caches. These items don't appear in the list.
+      description: Projects and caches that the API key can access appear in the list, with the key permissions for each resource. Unpinned keys with cache permissions list all caches that include a role for the owner. Key permissions cannot exceed the current roles of the owner. Changes to the owner roles can change the list. `create_project` is true if the key can call `PUT /projects`. Ordinary keys can still read public projects and public caches. These items don't appear in the list. Team keys report only their pinned team and permissions allowed by the owner's current membership.
       operationId: getUserKeyReach
       parameters:
       - name: api_id
@@ -14713,7 +14716,7 @@ paths:
       tags:
       - user
       summary: Regenerate an API key
-      description: Replace the key secret. The name, permissions, pins, allowed IPs and expiry stay the same. Requests with the old secret fail right away. Clients receive the new full key (with the ``GRAD`` prefix) one time. Requests to regenerate revoked keys, expired keys or state-managed keys fail. Calls that use API key authentication cannot reach this endpoint. Use a session instead.
+      description: Replace the key secret. The name, permissions, pins, allowed IPs and expiry stay the same. Requests with the old secret fail right away. Clients receive the new full key once, with its existing `GRAD` or `GTEAM` prefix. Team keys require team Admin or a native superuser. Requests to regenerate revoked keys, expired keys or state-managed keys fail. Calls that use API key authentication cannot reach this endpoint. Use a session instead.
       operationId: regenerateUserKey
       parameters:
       - name: api_id
@@ -16791,6 +16794,10 @@ components:
           type:
           - string
           - 'null'
+        team:
+          type:
+          - string
+          - 'null'
         created_at:
           type: string
         last_used_at:
@@ -16867,6 +16874,25 @@ components:
             $ref: '#/components/schemas/ApiKeyVisibleProjectOrCacheWithPermissions'
         create_project:
           type: boolean
+        team:
+          oneOf:
+          - $ref: '#/components/schemas/ApiKeyVisibleTeamWithPermissions'
+          - type: 'null'
+    ApiKeyVisibleTeamWithPermissions:
+      type: object
+      required:
+      - name
+      - display_name
+      - permissions
+      properties:
+        name:
+          type: string
+        display_name:
+          type: string
+        permissions:
+          type: array
+          items:
+            type: string
     ApproveSubscriptionRequest:
       type: object
       properties:
@@ -18586,6 +18612,10 @@ components:
           - string
           - 'null'
         cache:
+          type:
+          - string
+          - 'null'
+        team:
           type:
           - string
           - 'null'
@@ -22903,6 +22933,10 @@ components:
           type:
           - string
           - 'null'
+        team:
+          type:
+          - string
+          - 'null'
         allowed_ips:
           type:
           - array
@@ -27160,8 +27194,8 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: |-
-        JWT obtained from `/auth/basic/login`, or an API key prefixed with `GRAD`
-        (e.g. `Bearer GRADabcdef...`).
+        JWT obtained from `/auth/basic/login`, or the full API key returned at creation:
+        `Bearer GRAD<key>` for ordinary keys or `Bearer GTEAM<key>` for team keys.
     cacheBasic:
       type: http
       scheme: basic

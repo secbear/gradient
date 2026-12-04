@@ -8,7 +8,7 @@ use crate::api_spec::TeamPath;
 use crate::error::{WebError, WebResult};
 use crate::extractors::Query;
 use crate::helpers::ok_json;
-use crate::scope::{Admin, TeamScope};
+use crate::scope::{AdminWithApiKey, TeamScope, can::ManageWorkers};
 use axum::Json;
 use gradient_db::WebDb;
 use gradient_db::teams::demand::TeamDemand;
@@ -33,7 +33,7 @@ pub struct DemandQuery {
     responses((status = OK, description = "OK", body = TeamDemand), WebError)
 )]
 pub async fn get_team_worker_demand(
-    TeamScope { team, db, .. }: TeamScope<Admin>,
+    TeamScope { team, db, .. }: TeamScope<AdminWithApiKey<ManageWorkers>>,
     Query(query): Query<DemandQuery>,
 ) -> WebResult<Json<BaseResponse<TeamDemand>>> {
     let projects = match query.projects.as_deref() {

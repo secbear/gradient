@@ -12,6 +12,7 @@ use super::api_key::ApiKeyContext;
 
 const CACHE_KEY_ROUTES: &[&str] = &["/caches", "/user/keys/permissions"];
 const CACHE_KEY_PREFIX: &str = "/caches/{cache}";
+const TEAM_KEY_PREFIXES: &[&str] = &["/teams/{team}/workers", "/teams/{team}/webhooks"];
 const ALL_PROJECTS_ROUTE_PREFIXES: &[&str] = &[
     "/dashboard",
     "/search",
@@ -54,6 +55,19 @@ pub(crate) fn reject_api_key_for_route_reading_all_projects(
     }
 }
 
+fn api_key_team_scope_allows_route(matched_path: &str) -> Result<(), AccessRefusal> {
+    let route = api_route(matched_path);
+    if route == "/teams/{team}"
+        || TEAM_KEY_PREFIXES
+            .iter()
+            .any(|prefix| is_under(route, prefix))
+    {
+        Ok(())
+    } else {
+        Err(AccessRefusal::TeamPinnedKeyOnEndpoint)
+    }
+}
+
 pub(crate) fn refuse_request_outside_api_key_scope(
     parts: &Parts,
     api_key: Option<&ApiKeyContext>,
@@ -65,6 +79,11 @@ pub(crate) fn refuse_request_outside_api_key_scope(
         .extensions
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
+    if key.team_pin.is_some() {
+        api_key_team_scope_allows_route(
+            matched_path.ok_or(AccessRefusal::TeamPinnedKeyOnEndpoint)?,
+        )?;
+    }
     if key.cache_pin.is_some() {
         api_key_cache_scope_allows_route(
             matched_path.ok_or(AccessRefusal::CachePinnedKeyOnEndpoint)?,
@@ -81,6 +100,31 @@ pub(crate) fn refuse_request_outside_api_key_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_key_routes_are_limited_to_identity_workers_and_webhooks() {
+        for (path, allowed) in [
+            ("/api/v1/teams/{team}", true),
+            ("/api/v1/teams/{team}/workers", true),
+            ("/api/v1/teams/{team}/workers/{worker_id}", true),
+            ("/api/v1/teams/{team}/workers/demand", true),
+            ("/api/v1/teams/{team}/webhooks/{webhook}", true),
+            ("/api/v1/teams/{team}/members", false),
+            ("/api/v1/teams/{team}/workers-other", false),
+            ("/api/v1/teams/{team}/webhooks-other", false),
+            ("/api/v1/teams", false),
+            ("/api/v1/projects/{project}", false),
+            ("/api/v1/user", false),
+            ("/api/v1/admin/workers", false),
+            ("/cache/{cache}/nix-cache-info", false),
+        ] {
+            assert_eq!(
+                api_key_team_scope_allows_route(path).is_ok(),
+                allowed,
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn a_cache_key_reaches_its_cache_routes() {

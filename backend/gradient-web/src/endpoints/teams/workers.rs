@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::access::recheck_team_api_key_admin_authority;
 use crate::api_spec::TeamPath;
 use crate::audit::Audit;
+use crate::authorization::{TeamApiKeyAuthorisation, credential_insert_error_to_http_error};
 use crate::endpoints::admin::workers::start_or_cancel_worker_admin_drain;
 use crate::endpoints::projects::workers::{
     PatchWorkerRequest, RegisterWorkerRequest, WorkerConnection, WorkerLiveInfo,
@@ -17,9 +19,10 @@ use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::helpers::{OptionExt, ok_json};
 use crate::password_hashing_and_wrong_sign_in_attempts::compute_argon2_hash_for_new_password_on_blocking_pool_with_limited_semaphore_permit;
+use crate::permissions::Permission;
 use crate::refusal::SharedRefusal;
 use crate::resource::Resource;
-use crate::scope::{Admin, Member, TeamScope};
+use crate::scope::{AdminWithApiKey, MemberWithApiKey, TeamScope, can::ManageWorkers};
 use axum::extract::State;
 use axum::{Extension, Json};
 pub use gradient_api_types::TeamWorkerEntry;
@@ -84,6 +87,38 @@ async fn find_team_worker(db: &WebDb, team: TeamId, worker_id: &str) -> WebResul
         .or_not_found(Resource::TeamWorker)
 }
 
+fn prepare_team_worker_patch(
+    worker: MTeamWorker,
+    body: PatchWorkerRequest,
+) -> WebResult<ATeamWorker> {
+    if worker.managed && patch_edits_managed_fields(&body) {
+        return Err(SharedRefusal::WorkerManagedByState.into());
+    }
+    let mut active: ATeamWorker = worker.into();
+    if let Some(value) = body.active {
+        active.active = Set(value);
+    }
+    if let Some(name) = body.display_name {
+        active.display_name = Set(name.trim().to_string());
+    }
+    if let Some(value) = body.enable_network {
+        active.enable_network = Set(value);
+    }
+    if let Some(value) = body.enable_secrets {
+        active.enable_secrets = Set(value);
+    }
+    if let Some(value) = body.enable_exec {
+        active.enable_exec = Set(value);
+    }
+    if let Some(value) = body.enable_eval {
+        active.enable_eval = Set(value);
+    }
+    if let Some(value) = body.enable_build {
+        active.enable_build = Set(value);
+    }
+    Ok(active)
+}
+
 #[utoipa::path(
     get,
     path = "/teams/{team}/workers",
@@ -101,7 +136,7 @@ pub async fn get_team_workers(
         user,
         db,
         ..
-    }: TeamScope<Member>,
+    }: TeamScope<MemberWithApiKey<ManageWorkers>>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<Vec<TeamWorkerEntry>>>> {
     let failures = (user.superuser || role == Some(TeamRole::Admin))
@@ -139,7 +174,12 @@ pub async fn get_team_workers(
     responses((status = OK, description = "OK", body = WorkerRegistrationResponse), WebError)
 )]
 pub async fn post_team_worker(
-    TeamScope { team, user, .. }: TeamScope<Admin>,
+    TeamScope {
+        team,
+        user,
+        team_key_authorisation,
+        ..
+    }: TeamScope<AdminWithApiKey<ManageWorkers>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
     Extension(scheduler): Extension<Arc<Scheduler>>,
@@ -165,29 +205,59 @@ pub async fn post_team_worker(
         &token,
     )?;
 
-    gradient_db::teams::workers::register(
-        &state.web_db,
-        MTeamWorker {
-            id: TeamWorkerId::now_v7(),
-            team: team.id,
-            worker_id: worker_id.clone(),
-            token_hash,
-            token_encrypted,
-            url: body.url,
-            display_name: body.display_name.trim().to_string(),
-            gradient_ci: false,
-            enable_network: body.enable_network,
-            enable_secrets: body.enable_secrets,
-            enable_exec: body.enable_exec,
-            enable_eval: body.enable_eval,
-            enable_build: body.enable_build,
-            active: true,
-            managed: false,
-            created_by: Some(user.id),
-            created_at: gradient_types::now(),
-        },
-    )
-    .await?;
+    let worker = MTeamWorker {
+        id: TeamWorkerId::now_v7(),
+        team: team.id,
+        worker_id: worker_id.clone(),
+        token_hash,
+        token_encrypted,
+        url: body.url,
+        display_name: body.display_name.trim().to_string(),
+        gradient_ci: false,
+        enable_network: body.enable_network,
+        enable_secrets: body.enable_secrets,
+        enable_exec: body.enable_exec,
+        enable_eval: body.enable_eval,
+        enable_build: body.enable_build,
+        active: true,
+        managed: false,
+        created_by: Some(user.id),
+        created_at: gradient_types::now(),
+    };
+    if let Some(TeamApiKeyAuthorisation {
+        key,
+        fact,
+        client_ip,
+    }) = team_key_authorisation
+    {
+        let user = user.id;
+        let team = team.id;
+        gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
+            state.web_db.inner(),
+            user,
+            fact,
+            |tx| {
+                Box::pin(async move {
+                    recheck_team_api_key_admin_authority(
+                        tx,
+                        user,
+                        key,
+                        team,
+                        Permission::ManageWorkers,
+                        client_ip,
+                    )
+                    .await?;
+                    gradient_db::teams::workers::register(tx, worker)
+                        .await
+                        .map_err(WebError::from)
+                })
+            },
+        )
+        .await
+        .map_err(|error| credential_insert_error_to_http_error(error, |error| error))?;
+    } else {
+        gradient_db::teams::workers::register(&state.web_db, worker).await?;
+    }
 
     scheduler.request_reauth(&worker_id).await;
     for project in granted_projects(&state.web_db, team.id).await? {
@@ -220,45 +290,66 @@ pub async fn post_team_worker(
 )]
 pub async fn patch_team_worker(
     TeamScope {
-        team, db, params, ..
-    }: TeamScope<Admin>,
+        team,
+        user,
+        db,
+        params,
+        team_key_authorisation,
+        ..
+    }: TeamScope<AdminWithApiKey<ManageWorkers>>,
     audit: Audit,
     Extension(scheduler): Extension<Arc<Scheduler>>,
     JsonBody(body): JsonBody<PatchWorkerRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let worker_id: String = params.param("worker_id")?;
 
-    let worker = find_team_worker(&db.web_db, team.id, &worker_id).await?;
-    if worker.managed && patch_edits_managed_fields(&body) {
-        return Err(SharedRefusal::WorkerManagedByState.into());
+    let draining = body.draining;
+    if let Some(TeamApiKeyAuthorisation {
+        key,
+        fact,
+        client_ip,
+    }) = team_key_authorisation
+    {
+        let (user, team, lookup_id) = (user.id, team.id, worker_id.clone());
+        gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
+            db.web_db.inner(),
+            user,
+            fact,
+            |tx| {
+                Box::pin(async move {
+                    let credential = recheck_team_api_key_admin_authority(
+                        tx,
+                        user,
+                        key,
+                        team,
+                        Permission::ManageWorkers,
+                        client_ip,
+                    )
+                    .await?;
+                    let worker =
+                        gradient_db::teams::workers::lock_worker_of_team(tx, team, &lookup_id)
+                            .await?
+                            .or_not_found(Resource::TeamWorker)?;
+                    if !credential.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    let active = prepare_team_worker_patch(worker, body)?;
+                    gradient_db::teams::workers::update(tx, active)
+                        .await
+                        .map_err(WebError::from)
+                })
+            },
+        )
+        .await
+        .map_err(|error| credential_insert_error_to_http_error(error, |error| error))?;
+    } else {
+        let worker = find_team_worker(&db.web_db, team.id, &worker_id).await?;
+        let active = prepare_team_worker_patch(worker, body)?;
+        gradient_db::teams::workers::update(&db.web_db, active).await?;
     }
-
-    let mut active: ATeamWorker = worker.into();
-    if let Some(value) = body.active {
-        active.active = Set(value);
-    }
-    if let Some(name) = body.display_name {
-        active.display_name = Set(name.trim().to_string());
-    }
-    if let Some(value) = body.enable_network {
-        active.enable_network = Set(value);
-    }
-    if let Some(value) = body.enable_secrets {
-        active.enable_secrets = Set(value);
-    }
-    if let Some(value) = body.enable_exec {
-        active.enable_exec = Set(value);
-    }
-    if let Some(value) = body.enable_eval {
-        active.enable_eval = Set(value);
-    }
-    if let Some(value) = body.enable_build {
-        active.enable_build = Set(value);
-    }
-    gradient_db::teams::workers::update(&db.web_db, active).await?;
 
     reauth_team_workers(&scheduler, std::slice::from_ref(&worker_id)).await;
-    if let Some(draining) = body.draining {
+    if let Some(draining) = draining {
         start_or_cancel_worker_admin_drain(&scheduler, &worker_id, draining).await;
     }
 
@@ -285,19 +376,65 @@ pub async fn patch_team_worker(
 )]
 pub async fn delete_team_worker(
     TeamScope {
-        team, db, params, ..
-    }: TeamScope<Admin>,
+        team,
+        user,
+        db,
+        params,
+        team_key_authorisation,
+        ..
+    }: TeamScope<AdminWithApiKey<ManageWorkers>>,
     audit: Audit,
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let worker_id: String = params.param("worker_id")?;
 
-    let worker = find_team_worker(&db.web_db, team.id, &worker_id).await?;
-    if worker.managed {
-        return Err(SharedRefusal::WorkerManagedByState.into());
+    if let Some(TeamApiKeyAuthorisation {
+        key,
+        fact,
+        client_ip,
+    }) = team_key_authorisation
+    {
+        let (user, team, lookup_id) = (user.id, team.id, worker_id.clone());
+        gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
+            db.web_db.inner(),
+            user,
+            fact,
+            |tx| {
+                Box::pin(async move {
+                    let credential = recheck_team_api_key_admin_authority(
+                        tx,
+                        user,
+                        key,
+                        team,
+                        Permission::ManageWorkers,
+                        client_ip,
+                    )
+                    .await?;
+                    let worker =
+                        gradient_db::teams::workers::lock_worker_of_team(tx, team, &lookup_id)
+                            .await?
+                            .or_not_found(Resource::TeamWorker)?;
+                    if !credential.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    if worker.managed {
+                        return Err(SharedRefusal::WorkerManagedByState.into());
+                    }
+                    gradient_db::teams::workers::unregister(tx, worker)
+                        .await
+                        .map_err(WebError::from)
+                })
+            },
+        )
+        .await
+        .map_err(|error| credential_insert_error_to_http_error(error, |error| error))?;
+    } else {
+        let worker = find_team_worker(&db.web_db, team.id, &worker_id).await?;
+        if worker.managed {
+            return Err(SharedRefusal::WorkerManagedByState.into());
+        }
+        gradient_db::teams::workers::unregister(&db.web_db, worker).await?;
     }
-
-    gradient_db::teams::workers::unregister(&db.web_db, worker).await?;
     reauth_team_workers(&scheduler, std::slice::from_ref(&worker_id)).await;
     scheduler.connection_failures.clear(&worker_id);
 

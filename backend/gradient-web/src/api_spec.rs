@@ -71,7 +71,7 @@ impl Modify for SharedComponents {
             SecurityScheme::Http(
                 HttpBuilder::new()
                     .scheme(HttpAuthScheme::Bearer).bearer_format("JWT")
-                    .description(Some("JWT obtained from `/auth/basic/login`, or an API key prefixed with `GRAD`\n(e.g. `Bearer GRADabcdef...`)."))
+                    .description(Some("JWT obtained from `/auth/basic/login`, or the full API key returned at creation:\n`Bearer GRAD<key>` for ordinary keys or `Bearer GTEAM<key>` for team keys."))
                     .build(),
             ),
         );

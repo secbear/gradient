@@ -136,6 +136,7 @@ export interface ApiKeyInfo {
   cache_permissions: string[];
   project?: string | null;
   cache?: string | null;
+  team?: string | null;
   created_at: string;
   last_used_at?: string | null;
   expires_at?: string | null;
@@ -163,6 +164,13 @@ export interface ApiKeyVisibleProjectsAndCachesWithPermissionsResponse {
   projects: ApiKeyVisibleProjectOrCacheWithPermissions[];
   caches: ApiKeyVisibleProjectOrCacheWithPermissions[];
   create_project: boolean;
+  team?: ApiKeyVisibleTeamWithPermissions | null;
+}
+
+export interface ApiKeyVisibleTeamWithPermissions {
+  name: string;
+  display_name: string;
+  permissions: string[];
 }
 
 export interface ApproveSubscriptionRequest {
@@ -754,6 +762,7 @@ export interface CreateApiKeyRequest {
   cache_permissions?: string[];
   project?: string | null;
   cache?: string | null;
+  team?: string | null;
   allowed_ips?: string[] | null;
 }
 
@@ -2190,6 +2199,7 @@ export interface PatchApiKeyRequest {
   cache_permissions?: string[] | null;
   project?: string | null;
   cache?: string | null;
+  team?: string | null;
   allowed_ips?: string[] | null;
 }
 

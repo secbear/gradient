@@ -16,14 +16,16 @@ mod provider_flow;
 mod scim;
 mod websocket_credential_recheck;
 
+pub(crate) use self::api_key::TeamApiKeyAuthorisation;
 pub use self::api_key::{
     ApiKeyContext, DecodedRequest, JobPrincipal, JobTokenTaskAndExecJobIds, MaybeApiKey, Principal,
-    RateLimitBucketOwner,
+    RateLimitBucketOwner, TEAM_API_KEY_PREFIX,
 };
 pub use self::external_login::{PasswordLogin, sign_in_external};
 pub use self::identity_connect::{ConnectRefusal, can_disconnect, connect_identity};
 pub(crate) use self::job_scope::reject_job_token_without_project_credentials_or_privileged_actions;
 pub use self::job_scope::{JobScopeRefusal, job_mask};
+pub(crate) use self::jwt::team_api_key_authorisation_from_parts;
 pub use self::jwt::{
     Cliams, DownloadClaims, clear_jwt_token_cookie, cookie_value,
     create_session_and_token_with_locked_authorization_recheck, decode_download_token, decode_jwt,

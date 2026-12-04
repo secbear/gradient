@@ -15,7 +15,7 @@ use crate::helpers::{CreatedEntityResponse, ok_json};
 use crate::names::TeamName;
 use crate::permissions::Permission;
 use crate::resource::Resource;
-use crate::scope::{AdminUnmanaged, Member, TeamScope};
+use crate::scope::{AdminUnmanaged, MemberWithApiKey, TeamScope, can::ManageWorkers};
 use axum::extract::State;
 use axum::{Extension, Json};
 pub use gradient_api_types::{MakeTeamRequest, PatchTeamRequest, TeamResponse, TeamSummary};
@@ -265,7 +265,7 @@ pub async fn put_team(
     responses((status = OK, description = "OK", body = TeamResponse), WebError)
 )]
 pub async fn get_team(
-    TeamScope { team, role, .. }: TeamScope<Member>,
+    TeamScope { team, role, .. }: TeamScope<MemberWithApiKey<ManageWorkers>>,
 ) -> WebResult<Json<BaseResponse<TeamResponse>>> {
     Ok(ok_json(team_response_from_team_row_and_caller_team_role(
         team, role,

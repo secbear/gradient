@@ -19,6 +19,16 @@ use sea_orm::{
 };
 use std::collections::HashMap;
 
+pub async fn lock_team_row_for_key_share<C: ConnectionTrait>(
+    db: &C,
+    team: TeamId,
+) -> Result<Option<MTeam>, DbErr> {
+    ETeam::find_by_id(team)
+        .lock(sea_orm::sea_query::LockType::KeyShare)
+        .one(db)
+        .await
+}
+
 pub async fn team_role_of<C: ConnectionTrait>(
     db: &C,
     team: TeamId,

@@ -55,6 +55,18 @@ pub async fn by_id_of_owner<C: ConnectionTrait>(
     EWebhook::find_by_id(id).filter(owner.rows()).one(db).await
 }
 
+pub async fn by_id_of_owner_for_update<C: ConnectionTrait>(
+    db: &C,
+    owner: Owner,
+    id: WebhookId,
+) -> Result<Option<MWebhook>, DbErr> {
+    EWebhook::find_by_id(id)
+        .filter(owner.rows())
+        .lock_exclusive()
+        .one(db)
+        .await
+}
+
 pub async fn by_name_of_owner<C: ConnectionTrait>(
     db: &C,
     owner: Owner,

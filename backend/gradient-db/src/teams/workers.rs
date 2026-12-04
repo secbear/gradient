@@ -7,7 +7,7 @@
 use gradient_types::*;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
-    QueryFilter, QueryOrder,
+    QueryFilter, QueryOrder, QuerySelect,
 };
 use std::collections::HashMap;
 
@@ -132,9 +132,22 @@ pub async fn worker_of_team<C: ConnectionTrait>(
     team: TeamId,
     worker_id: &str,
 ) -> Result<Option<MTeamWorker>, DbErr> {
+    worker_of_team_query(team, worker_id).one(db).await
+}
+
+fn worker_of_team_query(team: TeamId, worker_id: &str) -> sea_orm::Select<ETeamWorker> {
     ETeamWorker::find()
         .filter(CTeamWorker::Team.eq(team))
         .filter(CTeamWorker::WorkerId.eq(worker_id))
+}
+
+pub async fn lock_worker_of_team(
+    db: &sea_orm::DatabaseTransaction,
+    team: TeamId,
+    worker_id: &str,
+) -> Result<Option<MTeamWorker>, DbErr> {
+    worker_of_team_query(team, worker_id)
+        .lock_exclusive()
         .one(db)
         .await
 }

@@ -74,6 +74,17 @@ pub fn team_key_verifier(key_hash: &str) -> String {
     format!("team:{key_hash}")
 }
 
+pub async fn by_team_key_hash<C: ConnectionTrait>(
+    db: &C,
+    key_hash: &str,
+) -> Result<Option<MApi>, DbErr> {
+    EApi::find()
+        .filter(CApi::Key.eq(team_key_verifier(key_hash)))
+        .filter(CApi::Team.is_not_null())
+        .one(db)
+        .await
+}
+
 pub async fn stamp_last_used<C: ConnectionTrait>(
     db: &C,
     api_key: MApi,
@@ -243,6 +254,16 @@ mod tests {
 
         let inserted = key.into_active_model().insert(&db).await.unwrap();
         assert!(by_key_hash(&db, &hash).await.unwrap().is_none());
+        assert_eq!(
+            by_team_key_hash(&db, &hash).await.unwrap().unwrap().id,
+            inserted.id
+        );
+        assert!(
+            by_team_key_hash(&db, &unrelated_hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             by_key_hash(&db, &unrelated_hash).await.unwrap().unwrap().id,
             unrelated.id

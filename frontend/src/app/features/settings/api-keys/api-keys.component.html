@@ -130,17 +130,23 @@
 
     <gr-divider />
 
-    <gr-form-field label="Scope">
-      <gr-select-button
-        [options]="scopeOptions"
-        [(ngModel)]="formScope"
-        optionLabel="label"
-        optionValue="value"
-        (ngModelChange)="onScopeChange()"
-      />
-    </gr-form-field>
+    @if (isEditingTeamKey()) {
+      <gr-form-field label="Scope" for="key-team" hint="Team scope cannot be changed.">
+        <input grInput id="key-team" [value]="'Team ' + editingKey()!.team" readonly />
+      </gr-form-field>
+    } @else {
+      <gr-form-field label="Scope">
+        <gr-select-button
+          [options]="scopeOptions"
+          [(ngModel)]="formScope"
+          optionLabel="label"
+          optionValue="value"
+          (ngModelChange)="onScopeChange()"
+        />
+      </gr-form-field>
+    }
 
-    @if (formScope === 'project') {
+    @if (!isEditingTeamKey() && formScope === 'project') {
       <gr-form-field label="Project" for="key-project" [invalid]="!!projectError()" [error]="projectError() ?? ''">
         <gr-select
           inputId="key-project"
@@ -154,7 +160,7 @@
       </gr-form-field>
     }
 
-    @if (formScope === 'cache') {
+    @if (!isEditingTeamKey() && formScope === 'cache') {
       <gr-form-field label="Cache" for="key-cache" [invalid]="!!cacheError()" [error]="cacheError() ?? ''">
         <gr-select
           inputId="key-cache"
@@ -188,17 +194,17 @@
     <gr-divider />
 
     @let keyCannotExceedOwnerPermissionsHint = "A key can never have more permissions than its owner's account.";
-    @if (formScope !== 'cache') {
-      <gr-form-field label="Project permissions" data-testid="key-project-permissions" [hint]="keyCannotExceedOwnerPermissionsHint" [invalid]="!!permissionsError()" [error]="permissionsError() ?? ''">
+    @if (isEditingTeamKey() || formScope !== 'cache') {
+      <gr-form-field [label]="isEditingTeamKey() ? 'Team permissions' : 'Project permissions'" data-testid="key-project-permissions" [hint]="keyCannotExceedOwnerPermissionsHint" [invalid]="!!permissionsError()" [error]="permissionsError() ?? ''">
         <app-permission-picker
           [permissions]="availablePermissions()"
-          [serverWidePermissions]="formScope === 'unrestrictedScope' ? serverWidePermissions() : []"
+          [serverWidePermissions]="!isEditingTeamKey() && formScope === 'unrestrictedScope' ? serverWidePermissions() : []"
           [selectablePermissionIds]="getPermissionIdsUserCanGrantForKeyBeingEdited()"
           [(selection)]="formPermissions"
         />
       </gr-form-field>
     }
-    @if (formScope !== 'project') {
+    @if (!isEditingTeamKey() && formScope !== 'project') {
       <gr-form-field label="Cache permissions" data-testid="key-cache-permissions" [hint]="formScope === 'cache' ? keyCannotExceedOwnerPermissionsHint : ''" [invalid]="formScope === 'cache' && !!permissionsError()" [error]="formScope === 'cache' ? permissionsError() ?? '' : ''">
         <app-permission-picker
           [permissions]="availableCachePermissions()"
@@ -257,7 +263,16 @@
     (retry)="openApiKeyAccessDialog(apiKeyWithOpenReachDialog()!)"
   >
     @if (reach) {
-      @if (!reach.projects.length && !reach.caches.length && !reach.create_project) {
+      @if (apiKeyWithOpenReachDialog()?.team != null) {
+        @let teamPermissions = reach.team?.permissions ?? [];
+        <p data-testid="key-reach-team">Team {{ reach.team?.display_name || apiKeyWithOpenReachDialog()!.team }}</p>
+        @if (teamPermissions.length) {
+          <p>{{ permissionIdsToCommaSeparatedLabels(teamPermissions) }}</p>
+        } @else {
+          <p>This key currently has no access to team operations.</p>
+        }
+        <p>Access depends on the owner's current team role.</p>
+      } @else if (!reach.projects.length && !reach.caches.length && !reach.create_project) {
         <p>This key cannot access private projects or caches. Any key can read public projects and caches.</p>
       }
       @if (reach.create_project) {
@@ -287,9 +302,11 @@
       }
       <gr-divider />
       <gr-copy-field label="Base URL for the API" [value]="config.apiBaseUrl" />
-      <gr-form-field label="Example request" for="key-reach-curl" hint="Set GRADIENT_TOKEN to the value of the key before command execution.">
-        <gr-copy-field inputId="key-reach-curl" [value]="buildCurlCommandExampleForKeyScope(apiKeyWithOpenReachDialog()!)" />
-      </gr-form-field>
+      @if (apiKeyWithOpenReachDialog()?.team == null) {
+        <gr-form-field label="Example request" for="key-reach-curl" hint="Set GRADIENT_TOKEN to the value of the key before command execution.">
+          <gr-copy-field inputId="key-reach-curl" [value]="buildCurlCommandExampleForKeyScope(apiKeyWithOpenReachDialog()!)" />
+        </gr-form-field>
+      }
     }
   </gr-load-state>
 </gr-dialog>

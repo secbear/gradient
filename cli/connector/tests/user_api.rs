@@ -89,6 +89,32 @@ fn one_api_key_info_response_json() -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn list_keys_preserves_team_scope_and_accepts_legacy_omission() {
+    let server = MockServer::start().await;
+    let ordinary = one_api_key_info_response_json();
+    let mut team = ordinary.clone();
+    team["id"] = json!("00000000-0000-0000-0000-000000000002");
+    team["name"] = json!("autoscaler");
+    team["permissions"] = json!(["manageWorkers"]);
+    team["team"] = json!("workers");
+    Mock::given(method("GET"))
+        .and(path("/api/v1/user/keys"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok(json!([ordinary, team]))))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let keys = connector_client_for_wiremock_with_bearer_token(&server)
+        .user()
+        .keys()
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(keys[0].team.is_none());
+    assert_eq!(keys[1].team.as_deref(), Some("workers"));
+}
+
+#[tokio::test]
 async fn delete_own_account_sends_the_password() {
     let server = MockServer::start().await;
     Mock::given(method("DELETE"))
@@ -136,7 +162,7 @@ async fn create_key_returns_the_token_string() {
     Mock::given(method("POST"))
         .and(path("/api/v1/user/keys"))
         .and(body_json(
-            json!({"name": "ci", "permissions": ["viewProject"]}),
+            json!({"name": "ci", "permissions": ["viewProject"], "cache_permissions": []}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(ok("GRADabc")))
         .mount(&server)
@@ -151,6 +177,7 @@ async fn create_key_returns_the_token_string() {
             expires_in_days: None,
             project: None,
             cache: None,
+            team: None,
             allowed_ips: None,
         })
         .await
@@ -180,6 +207,7 @@ async fn create_api_key_forbidden_with_cli_auth_needs_browser_session_returns_co
             expires_in_days: None,
             project: None,
             cache: None,
+            team: None,
             allowed_ips: None,
         })
         .await;
@@ -217,6 +245,7 @@ async fn edit_api_key_patches_by_id() {
                 cache_permissions: None,
                 project: None,
                 cache: None,
+                team: None,
                 allowed_ips: None,
             },
         )

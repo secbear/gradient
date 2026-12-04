@@ -40,6 +40,8 @@ pub struct CreateApiKeyRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_ips: Option<Vec<String>>,
 }
 
@@ -65,6 +67,12 @@ pub struct PatchApiKeyRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub cache: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub team: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_ips: Option<Vec<String>>,
 }
@@ -78,6 +86,8 @@ pub struct ApiKeyInfo {
     pub cache_permissions: Vec<String>,
     pub project: Option<String>,
     pub cache: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
     pub created_at: String,
     pub last_used_at: Option<String>,
     pub expires_at: Option<String>,
@@ -93,7 +103,7 @@ mod api_key_request_tests {
 
     #[test]
     fn unknown_key_scope_fields_are_not_discarded() {
-        for field in ["team", "scope"] {
+        for field in ["scope", "team_id"] {
             let mut body = json!({ "name": "autoscaler", "permissions": ["manageWorkers"] });
             body[field] = json!("workers");
             assert!(serde_json::from_value::<CreateApiKeyRequest>(body.clone()).is_err());
@@ -135,6 +145,22 @@ mod api_key_request_tests {
         let empty: PatchApiKeyRequest = serde_json::from_value(json!({})).unwrap();
         assert!(empty.project.is_none());
         assert!(empty.cache.is_none());
+        assert!(empty.team.is_none());
+        for (wire, expected) in [
+            (json!({"team": null}), Some(None)),
+            (
+                json!({"team": "builders"}),
+                Some(Some("builders".to_owned())),
+            ),
+        ] {
+            let patch: PatchApiKeyRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(patch.team, expected);
+            assert_eq!(serde_json::to_value(patch).unwrap(), wire);
+        }
+        let team = json!({"name": "autoscaler", "permissions": ["manageWorkers"],
+                          "cache_permissions": [], "team": "builders"});
+        let request: CreateApiKeyRequest = serde_json::from_value(team.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), team);
     }
 }
 

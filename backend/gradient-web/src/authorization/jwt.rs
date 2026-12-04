@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::api_key::{ApiKeyContext, DecodedRequest, JobTokenTaskAndExecJobIds};
+use super::api_key::{
+    ApiKeyContext, DecodedRequest, JobTokenTaskAndExecJobIds, RateLimitBucketOwner,
+    TEAM_API_KEY_PREFIX,
+};
+use super::api_key::{MaybeApiKey, TeamApiKeyAuthorisation};
 use super::job_scope::job_mask;
 use super::middleware::credential_insert_error_to_http_error;
 use crate::error::WebError;
@@ -75,6 +79,56 @@ pub(super) fn session_cookie_token(headers: &HeaderMap) -> Option<&str> {
 
 pub fn extract_bearer_or_cookie(headers: &HeaderMap) -> Option<&str> {
     bearer_token(headers).or_else(|| session_cookie_token(headers))
+}
+
+fn team_api_key_authorising_fact(
+    bucket: RateLimitBucketOwner,
+    headers: &HeaderMap,
+    team: TeamId,
+) -> Result<VerifiedFactForSessionOrCredentialCreation, WebError> {
+    let RateLimitBucketOwner::ApiKey(id) = bucket else {
+        return Err(WebError::invalid_credentials());
+    };
+    let raw = extract_bearer_or_cookie(headers)
+        .and_then(|token| token.strip_prefix(TEAM_API_KEY_PREFIX))
+        .ok_or_else(WebError::invalid_credentials)?;
+    Ok(VerifiedFactForSessionOrCredentialCreation::ExistingApiKey {
+        id,
+        team,
+        verifier: SecretString::from(gradient_db::api_keys::team_key_verifier(&hash_api_key(raw))),
+    })
+}
+
+pub(crate) fn team_api_key_authorisation_from_parts(
+    parts: &axum::http::request::Parts,
+    team: TeamId,
+) -> Result<Option<TeamApiKeyAuthorisation>, WebError> {
+    if parts
+        .extensions
+        .get::<MaybeApiKey>()
+        .and_then(MaybeApiKey::as_ref)
+        .is_none_or(|key| key.team_pin.is_none())
+    {
+        return Ok(None);
+    }
+    let bucket = parts
+        .extensions
+        .get::<RateLimitBucketOwner>()
+        .copied()
+        .ok_or_else(WebError::invalid_credentials)?;
+    let RateLimitBucketOwner::ApiKey(key) = bucket else {
+        return Err(WebError::invalid_credentials());
+    };
+    let crate::client_ip::ClientIp(client_ip) = parts
+        .extensions
+        .get::<crate::client_ip::ClientIp>()
+        .copied()
+        .ok_or_else(WebError::invalid_credentials)?;
+    Ok(Some(TeamApiKeyAuthorisation {
+        key,
+        fact: team_api_key_authorising_fact(bucket, &parts.headers, team)?,
+        client_ip,
+    }))
 }
 
 pub fn clear_jwt_token_cookie(use_tls: bool) -> String {
@@ -252,8 +306,12 @@ pub async fn decode_jwt(
         return decode_job_token(db, &jwt).await;
     }
 
+    if let Some(raw) = jwt.strip_prefix(TEAM_API_KEY_PREFIX) {
+        return decode_api_key(db, last_used_stamps, raw, ApiKeyTransport::Team).await;
+    }
+
     if let Some(raw) = jwt.strip_prefix("GRAD") {
-        return decode_api_key(db, last_used_stamps, raw).await;
+        return decode_api_key(db, last_used_stamps, raw, ApiKeyTransport::Ordinary).await;
     }
 
     let claims: Cliams = verify_claims(jwt_secret, &jwt).map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -276,19 +334,29 @@ pub async fn decode_jwt(
     Ok(DecodedRequest::Session { session })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApiKeyTransport {
+    Ordinary,
+    Team,
+}
+
 async fn decode_api_key(
     db: &WebDb,
     last_used_stamps: &Debounce<Uuid>,
     raw: &str,
+    transport: ApiKeyTransport,
 ) -> Result<DecodedRequest, StatusCode> {
     let key_hash = hash_api_key(raw);
-    let api_key = gradient_db::api_keys::by_key_hash(db, &key_hash)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let api_key = match transport {
+        ApiKeyTransport::Team => gradient_db::api_keys::by_team_key_hash(db, &key_hash).await,
+        ApiKeyTransport::Ordinary => gradient_db::api_keys::by_key_hash(db, &key_hash).await,
+    }
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::UNAUTHORIZED)?;
 
     let now = gradient_types::now();
-    if !api_key.is_usable_at(now) {
+    if !api_key.is_usable_at(now) || (transport == ApiKeyTransport::Team) != api_key.team.is_some()
+    {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
@@ -297,6 +365,7 @@ async fn decode_api_key(
         cache_permission_mask: api_key.cache_permission,
         project: api_key.project,
         cache_pin: api_key.cache,
+        team_pin: api_key.team,
         allowed_ips: api_key.allowed_ips.clone().unwrap_or_default(),
         job_binding: None,
     };
@@ -329,6 +398,7 @@ async fn decode_job_token(db: &WebDb, raw: &str) -> Result<DecodedRequest, Statu
         cache_permission_mask: 0,
         project: Some(job.project),
         cache_pin: None,
+        team_pin: None,
         allowed_ips: Vec::new(),
         job_binding: Some(JobTokenTaskAndExecJobIds {
             task: job.task,

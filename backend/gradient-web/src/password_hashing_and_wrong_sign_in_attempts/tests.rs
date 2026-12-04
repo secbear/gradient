@@ -463,6 +463,120 @@ async fn take_all_password_hash_semaphore_permits() -> OwnedSemaphorePermit {
     held_semaphore_permits
 }
 
+#[tokio::test]
+async fn team_api_key_worker_registration_rejects_owner_demoted_while_waiting_for_hash_slot() {
+    use std::future::IntoFuture;
+
+    use axum::http::StatusCode;
+    use gradient_entity::{api, team, team_user, team_worker, user};
+    use gradient_fixtures::{database::TestDatabase, rows};
+    use gradient_types::permissions::Permission;
+    use gradient_types::{ApiId, TeamRole};
+    use sea_orm::sqlx::AssertSqlSafe;
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+
+    let _all_slots_test_guard = PASSWORD_HASHING_SEMAPHORE_ALL_SLOTS_TEST_MUTEX.lock().await;
+    let database = TestDatabase::create().await;
+    let db = database.connection();
+    let owner = gradient_db::rows::insert::<user::Entity, _>(&db, rows::user())
+        .await
+        .expect("owner is inserted");
+    let platform = gradient_db::rows::insert::<team::Entity, _>(&db, rows::team())
+        .await
+        .expect("team is inserted");
+    let membership =
+        gradient_db::rows::insert::<team_user::Entity, _>(&db, rows::team_member(TeamRole::Admin))
+            .await
+            .expect("Admin membership is inserted");
+    let raw_key = crate::authorization::generate_api_key();
+    gradient_db::rows::insert::<api::Entity, _>(
+        &db,
+        api::Model {
+            id: ApiId::now_v7(),
+            owned_by: owner.id,
+            name: "worker controller".into(),
+            key: gradient_db::api_keys::team_key_verifier(&crate::authorization::hash_api_key(
+                &raw_key,
+            )),
+            team: Some(platform.id),
+            permission: Permission::ManageWorkers.bit(),
+            created_at: gradient_types::now(),
+            last_used_at: gradient_types::now(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("team-pinned API key is inserted");
+    let server = axum_test::TestServer::new(
+        crate::create_router(
+            gradient_test_support::state::TestState::new()
+                .web_db(db.clone())
+                .worker_db(db.clone())
+                .cache_db(db.clone())
+                .build(),
+        )
+        .unwrap()
+        .layer(axum::extract::connect_info::MockConnectInfo(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        )),
+    );
+    let mut observer = db
+        .get_postgres_connection_pool()
+        .acquire()
+        .await
+        .expect("Postgres observer connection is acquired");
+    let held_semaphore_permits = take_all_password_hash_semaphore_permits().await;
+    let response = {
+        let request = server
+            .post("/api/v1/teams/platform/workers")
+            .add_header("authorization", format!("Bearer GTEAM{raw_key}"))
+            .json(&serde_json::json!({ "display_name": "Team Builder" }))
+            .into_future();
+        tokio::pin!(request);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let scope_query_completed = tokio::select! {
+                    biased;
+                    _ = request.as_mut() => {
+                        panic!("registration completed before releasing the hash permit");
+                    }
+                    observed = sea_orm::sqlx::query_scalar::<_, bool>(AssertSqlSafe(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                         WHERE datname = current_database() AND pid <> pg_backend_pid() \
+                         AND state = 'idle' AND query LIKE 'SELECT%' \
+                         AND query LIKE '%FROM \"team_user\"%' AND query LIKE '%\"role\"%')",
+                    )).fetch_one(&mut *observer) => observed.expect("Postgres activity is read"),
+                };
+                if scope_query_completed {
+                    break;
+                }
+            }
+            let mut demoted = membership.into_active_model();
+            demoted.role = Set(TeamRole::Member);
+            demoted.update(&db).await.expect("owner is demoted");
+        })
+        .await
+        .expect("scope query and demotion finish before the hash-slot wait limit");
+        drop(held_semaphore_permits);
+        tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("registration finishes after the hash permit is released")
+    };
+    response.assert_status(StatusCode::FORBIDDEN);
+    assert!(
+        team_worker::Entity::find()
+            .filter(team_worker::Column::Team.eq(platform.id))
+            .filter(team_worker::Column::Active.eq(true))
+            .all(&db)
+            .await
+            .expect("team workers are read")
+            .is_empty()
+    );
+    drop(observer);
+    drop(server);
+    database.finish().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn test_verify_password_returns_busy_error_when_all_hash_slots_stay_taken_until_wait_limit() {
     let password_verification_hash_slot_wait_start_instant = tokio::time::Instant::now();

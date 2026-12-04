@@ -8,7 +8,9 @@ use super::refusal::WebhookRefusal;
 use crate::access::{
     CacheAccess, Caller, ProjectAccess, TeamAccess, load_cache, load_project, load_team,
 };
-use crate::authorization::MaybeApiKey;
+use crate::authorization::{
+    MaybeApiKey, TeamApiKeyAuthorisation, team_api_key_authorisation_from_parts,
+};
 use crate::error::{WebError, require_superuser};
 use crate::permissions::{CachePermission, Permission, superuser_permission_for_http_method};
 use crate::scope::PathParams;
@@ -29,6 +31,7 @@ pub struct WebhookOwner {
     pub team: Option<TeamId>,
     pub user: MUser,
     pub params: PathParams,
+    pub(super) team_key_authorisation: Option<TeamApiKeyAuthorisation>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -119,6 +122,7 @@ impl FromRequestParts<Arc<ServerState>> for WebhookOwner {
                 team: None,
                 user,
                 params,
+                team_key_authorisation: None,
             });
         }
         if params.contains("cache") {
@@ -140,6 +144,7 @@ impl FromRequestParts<Arc<ServerState>> for WebhookOwner {
                 team: None,
                 user,
                 params,
+                team_key_authorisation: None,
             });
         }
         if params.contains("team") {
@@ -148,11 +153,12 @@ impl FromRequestParts<Arc<ServerState>> for WebhookOwner {
                 &user,
                 api_key.as_ref(),
                 params.param("team")?,
-                TeamAccess::Admin {
-                    reject_managed: false,
+                TeamAccess::AdminWithApiKey {
+                    permission: Permission::ManageWebhooks,
                 },
             )
             .await?;
+            let team_key_authorisation = team_api_key_authorisation_from_parts(parts, team.id)?;
             return Ok(Self {
                 scope: WebhookScope::Team,
                 project: None,
@@ -160,6 +166,7 @@ impl FromRequestParts<Arc<ServerState>> for WebhookOwner {
                 team: Some(team.id),
                 user,
                 params,
+                team_key_authorisation,
             });
         }
         require_superuser(&user, superuser_permission_for_http_method(&parts.method))?;
@@ -170,6 +177,7 @@ impl FromRequestParts<Arc<ServerState>> for WebhookOwner {
             team: None,
             user,
             params,
+            team_key_authorisation: None,
         })
     }
 }

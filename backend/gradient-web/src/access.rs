@@ -29,6 +29,8 @@ use sea_orm::sea_query::Expr;
 pub(crate) enum AccessRefusal {
     #[error("Cache-pinned API key cannot be used on this endpoint.")]
     CachePinnedKeyOnEndpoint,
+    #[error("Team-pinned API key cannot be used on this endpoint.")]
+    TeamPinnedKeyOnEndpoint,
     #[error(
         "An API key pinned to one project can't use this endpoint. This endpoint can show data from all projects."
     )]
@@ -76,6 +78,7 @@ impl Refusal for AccessRefusal {
                 permissions.iter().map(|p| p.as_wire_name()).collect()
             }
             Self::CachePinnedKeyOnEndpoint
+            | Self::TeamPinnedKeyOnEndpoint
             | Self::ProjectPinnedKeyOnAllProjectsEndpoint
             | Self::KeyPinnedToDifferentCache => Vec::new(),
         }
@@ -154,6 +157,9 @@ pub async fn load_project(
     project_name: String,
     access: ProjectAccess,
 ) -> WebResult<MProject> {
+    if api_key.is_some_and(|k| k.team_pin.is_some()) {
+        return Err(AccessRefusal::TeamPinnedKeyOnEndpoint.into());
+    }
     if api_key.is_some_and(|k| k.cache_pin.is_some()) {
         return Err(AccessRefusal::CachePinnedKeyOnEndpoint.into());
     }
@@ -209,6 +215,9 @@ pub async fn load_task(
     task_name: String,
     access: TaskAccess,
 ) -> WebResult<(MProject, MTask)> {
+    if api_key.is_some_and(|k| k.team_pin.is_some()) {
+        return Err(AccessRefusal::TeamPinnedKeyOnEndpoint.into());
+    }
     if api_key.is_some_and(|k| k.cache_pin.is_some()) {
         return Err(AccessRefusal::CachePinnedKeyOnEndpoint.into());
     }
@@ -302,6 +311,9 @@ pub async fn can_access_project_resource(
 ) -> WebResult<()> {
     use ProjectItemAccessRequirement::*;
 
+    if api_key.is_some_and(|k| k.team_pin.is_some()) {
+        return Err(AccessRefusal::TeamPinnedKeyOnEndpoint.into());
+    }
     if api_key
         .and_then(|key| key.job_binding)
         .is_some_and(|binding| !binding.allows_resource(resource))
@@ -346,6 +358,9 @@ pub async fn load_cache(
     cache_name: String,
     access: CacheAccess,
 ) -> WebResult<MCache> {
+    if api_key.is_some_and(|k| k.team_pin.is_some()) {
+        return Err(AccessRefusal::TeamPinnedKeyOnEndpoint.into());
+    }
     let label = Resource::Cache;
 
     let cache = get_any_cache_by_name(db, cache_name)
@@ -487,7 +502,9 @@ pub fn api_key_is_pinned_to_other_project(
     api_key: Option<&ApiKeyContext>,
     project_id: ProjectId,
 ) -> bool {
-    api_key.is_some_and(|ctx| ctx.project.is_some_and(|pinned| pinned != project_id))
+    api_key.is_some_and(|ctx| {
+        ctx.team_pin.is_some() || ctx.project.is_some_and(|pinned| pinned != project_id)
+    })
 }
 
 fn api_key_cannot_use_project_permissions(
@@ -549,7 +566,8 @@ async fn is_cache_project_subscriber(
     api_key: Option<&ApiKeyContext>,
 ) -> WebResult<bool> {
     if api_key.is_some_and(|key| {
-        !api_key_without_cache_pin_can_read_project_caches(key.mask, key.cache_pin)
+        key.team_pin.is_some()
+            || !api_key_without_cache_pin_can_read_project_caches(key.mask, key.cache_pin)
     }) {
         return Ok(false);
     }
@@ -626,7 +644,9 @@ async fn cache_member_role_and_permission_mask(
     api_key: Option<&ApiKeyContext>,
 ) -> WebResult<Option<CacheRoleAndPermissionMask>> {
     if api_key.is_some_and(|key| {
-        key.cache_permission_mask == 0 || key.cache_pin.is_some_and(|pin| pin != cache_id)
+        key.team_pin.is_some()
+            || key.cache_permission_mask == 0
+            || key.cache_pin.is_some_and(|pin| pin != cache_id)
     }) {
         return Ok(None);
     }
@@ -773,6 +793,8 @@ pub(crate) fn reject_managed_cache(cache: &MCache) -> WebResult<()> {
 pub enum TeamAccess {
     Member,
     Admin { reject_managed: bool },
+    MemberWithApiKey { permission: Permission },
+    AdminWithApiKey { permission: Permission },
 }
 
 pub async fn load_team(
@@ -782,16 +804,38 @@ pub async fn load_team(
     team_name: String,
     access: TeamAccess,
 ) -> WebResult<(MTeam, Option<TeamRole>)> {
-    crate::authorization::reject_api_key_authentication(api_key)?;
+    match access {
+        TeamAccess::MemberWithApiKey { permission }
+        | TeamAccess::AdminWithApiKey { permission } => {
+            if let Some(key) = api_key {
+                if key.team_pin.is_none() {
+                    crate::authorization::reject_api_key_authentication(api_key)?;
+                }
+                if key.project.is_some() || key.cache_pin.is_some() || key.job_binding.is_some() {
+                    return Err(AccessRefusal::TeamPinnedKeyOnEndpoint.into());
+                }
+                if !mask_grants(key.mask, permission) {
+                    return Err(SharedRefusal::MissingPermission.into());
+                }
+            }
+        }
+        _ => crate::authorization::reject_api_key_authentication(api_key)?,
+    }
 
     let team = gradient_db::teams::by_name(db, &team_name)
         .await?
         .or_not_found(Resource::Team)?;
+    if api_key.is_some_and(|key| key.team_pin != Some(team.id)) {
+        return Err(WebError::not_found(Resource::Team));
+    }
     let role = gradient_db::teams::team_role_of(db, team.id, user.id).await?;
+    let may_use_superuser = user.superuser && api_key.is_none();
 
     match (access, role) {
-        (_, None) if !user.superuser => return Err(WebError::not_found(Resource::Team)),
-        (TeamAccess::Admin { .. }, Some(TeamRole::Member)) if !user.superuser => {
+        (_, None) if !may_use_superuser => return Err(WebError::not_found(Resource::Team)),
+        (TeamAccess::Admin { .. } | TeamAccess::AdminWithApiKey { .. }, Some(TeamRole::Member))
+            if !may_use_superuser =>
+        {
             return Err(SharedRefusal::MissingPermission.into());
         }
         _ => {}
@@ -806,6 +850,41 @@ pub async fn load_team(
     }
 
     Ok((team, role))
+}
+
+// The credential-creation helper holds the user, team and presented key locks.
+pub(crate) async fn recheck_team_api_key_admin_authority(
+    tx: &sea_orm::DatabaseTransaction,
+    user: UserId,
+    key: gradient_types::ApiId,
+    team: gradient_types::TeamId,
+    permission: Permission,
+    client_ip: std::net::IpAddr,
+) -> WebResult<gradient_types::MApi> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+
+    let key = gradient_db::lookup::by_id::<gradient_types::EApi, _>(tx, key)
+        .await?
+        .ok_or_else(WebError::invalid_credentials)?;
+    if key.owned_by != user || key.team != Some(team) || !mask_grants(key.permission, permission) {
+        return Err(SharedRefusal::MissingPermission.into());
+    }
+    if !crate::ip_allowlist::is_allowed(client_ip, key.allowed_ips.as_deref().unwrap_or_default()) {
+        return Err(SharedRefusal::SourceIpNotAllowed.into());
+    }
+    let member = gradient_types::ETeamUser::find()
+        .filter(gradient_types::CTeamUser::Team.eq(team))
+        .filter(gradient_types::CTeamUser::User.eq(user))
+        .lock_shared()
+        .one(tx)
+        .await?;
+    if member.is_none_or(|member| member.role != TeamRole::Admin) {
+        return Err(SharedRefusal::MissingPermission.into());
+    }
+    if !key.is_usable_at(gradient_types::now()) {
+        return Err(WebError::invalid_credentials());
+    }
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -1326,6 +1405,7 @@ mod tests {
             cache_permission_mask: 0,
             project,
             cache_pin: None,
+            team_pin: None,
             allowed_ips: Vec::new(),
             job_binding: None,
         }
@@ -1775,6 +1855,7 @@ mod tests {
             cache_permission_mask: crate::permissions::cache_view_mask(),
             project: None,
             cache_pin: Some(cache_fixture(false).id),
+            team_pin: None,
             allowed_ips: Vec::new(),
             job_binding: None,
         }
@@ -2034,6 +2115,7 @@ mod tests {
                 "a0000000-0000-0000-0000-000000000001"
             ))),
             cache_pin: None,
+            team_pin: None,
             allowed_ips: Vec::new(),
             job_binding: None,
         }

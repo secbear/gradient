@@ -669,6 +669,7 @@ mod tests {
             cache_permission_mask: 0,
             project: None,
             cache_pin: None,
+            team_pin: None,
             allowed_ips: Vec::new(),
             job_binding: None,
         };

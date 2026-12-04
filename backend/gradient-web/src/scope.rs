@@ -199,6 +199,8 @@ pub struct Readable;
 pub struct Member;
 pub struct Admin;
 pub struct AdminUnmanaged;
+pub struct MemberWithApiKey<P>(PhantomData<P>);
+pub struct AdminWithApiKey<P>(PhantomData<P>);
 pub struct Requires<P>(PhantomData<P>);
 pub struct RequiresUnmanaged<P>(PhantomData<P>);
 
@@ -303,6 +305,18 @@ impl<P: RequiredCachePermission> CacheRule for RequiresUnmanaged<P> {
 
 pub trait TeamRule: Send + Sync + 'static {
     const ACCESS: TeamAccess;
+}
+
+impl<P: RequiredPermission> TeamRule for MemberWithApiKey<P> {
+    const ACCESS: TeamAccess = TeamAccess::MemberWithApiKey {
+        permission: P::PERMISSION,
+    };
+}
+
+impl<P: RequiredPermission> TeamRule for AdminWithApiKey<P> {
+    const ACCESS: TeamAccess = TeamAccess::AdminWithApiKey {
+        permission: P::PERMISSION,
+    };
 }
 
 impl TeamRule for Member {
@@ -443,6 +457,7 @@ pub struct TeamScope<R: TeamRule> {
     pub role: Option<TeamRole>,
     pub user: MUser,
     pub api_key: Option<ApiKeyContext>,
+    pub(crate) team_key_authorisation: Option<crate::authorization::TeamApiKeyAuthorisation>,
     pub db: DbContext,
     pub params: PathParams,
     rule: PhantomData<R>,
@@ -466,11 +481,14 @@ impl<R: TeamRule> FromRequestParts<Arc<ServerState>> for TeamScope<R> {
             R::ACCESS,
         )
         .await?;
+        let team_key_authorisation =
+            crate::authorization::team_api_key_authorisation_from_parts(parts, team.id)?;
         Ok(Self {
             team,
             role,
             user,
             api_key,
+            team_key_authorisation,
             db,
             params,
             rule: PhantomData,

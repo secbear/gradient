@@ -1485,14 +1485,14 @@ fn pinned_state_file_api_key_cannot_list_create_project_but_unpinned_can() {
 
 #[test]
 fn rejects_use_superuser_rights_on_api_key_of_non_superuser_but_allows_superuser() {
-    let state_with_owner = |superuser: bool| {
+    let state_with_owner = |label: &str, username: &str, owner: &str, superuser: bool| {
         let json = format!(
             r#"{{
             "users": {{
-                "alice": {{ "username": "alice", "name": "Alice", "email": "a@x.io", "password_file": "/dev/null", "superuser": {superuser} }}
+                "{label}": {{ "username": "{username}", "name": "Alice", "email": "a@x.io", "password_file": "/dev/null", "superuser": {superuser} }}
             }},
             "api_keys": {{
-                "admin": {{ "name": "admin", "key_file": "/dev/null", "owned_by": "alice", "permissions": ["readSuperuser"] }}
+                "admin": {{ "name": "admin", "key_file": "/dev/null", "owned_by": "{owner}", "permissions": ["readSuperuser"] }}
             }}
         }}"#
         );
@@ -1501,22 +1501,26 @@ fn rejects_use_superuser_rights_on_api_key_of_non_superuser_but_allows_superuser
             .validate()
     };
 
-    let regular_owner = state_with_owner(false);
-    let superuser_owner = state_with_owner(true);
-
-    assert!(
-        regular_owner
-            .errors
-            .iter()
-            .any(|e| e.field == "api_keys.admin.permissions"),
-        "errors: {:?}",
-        regular_owner.errors
-    );
-    assert!(
-        superuser_owner.is_valid,
-        "errors: {:?}",
-        superuser_owner.errors
-    );
+    for (label, username, owner) in [
+        ("alice", "alice", "alice"),
+        ("owner-slot", "admin", "ADMIN"),
+    ] {
+        let regular_owner = state_with_owner(label, username, owner, false);
+        let superuser_owner = state_with_owner(label, username, owner, true);
+        assert!(
+            regular_owner
+                .errors
+                .iter()
+                .any(|e| e.field == "api_keys.admin.permissions"),
+            "errors: {:?}",
+            regular_owner.errors
+        );
+        assert!(
+            superuser_owner.is_valid,
+            "errors: {:?}",
+            superuser_owner.errors
+        );
+    }
 }
 
 fn validate_state_with_alice_and_ci_api_key_json(
@@ -1571,6 +1575,162 @@ fn state_validation_rejects_api_key_pinned_to_project_with_cache_permissions() {
         "errors: {:?}",
         result.errors
     );
+}
+
+#[test]
+fn state_api_key_team_pin_validation_and_legacy_default() {
+    let base: StateConfiguration = serde_json::from_value(serde_json::json!({
+        "users": { "alice": { "username": "alice", "name": "Alice", "email": "a@x.io" } },
+        "teams": { "platform": { "name": "platform", "display_name": "Platform" } },
+        "projects": { "acme": { "name": "acme", "display_name": "ACME", "private_key_file": "k", "public": false, "created_by": "alice" } },
+        "api_keys": { "ci": { "name": "ci", "key_file": "k", "owned_by": "alice", "permissions": ["manageWorkers"] } }
+    })).unwrap();
+    assert!(base.api_keys["ci"].team.is_none());
+    assert!(base.validate().is_valid);
+    let mut renamed = base.clone();
+    renamed.teams.get_mut("platform").unwrap().name = "workers".into();
+    renamed.api_keys.get_mut("ci").unwrap().team = Some("workers".into());
+    assert!(renamed.validate().is_valid);
+    let mut duplicate_team = renamed.clone();
+    duplicate_team
+        .teams
+        .insert("another".into(), renamed.teams["platform"].clone());
+    assert!(
+        duplicate_team
+            .validate()
+            .errors
+            .iter()
+            .any(|error| error.message.contains("Duplicate team name 'workers'"))
+    );
+    renamed.api_keys.get_mut("ci").unwrap().team = Some("platform".into());
+    assert!(
+        renamed
+            .validate()
+            .errors
+            .iter()
+            .any(|error| error.field == "api_keys.ci.team")
+    );
+    for (team, project, cache_permissions, permissions, field) in [
+        ("platform", None, vec![], vec!["manageWorkers"], None),
+        ("unknown", None, vec![], vec!["manageWorkers"], Some("team")),
+        (
+            "platform",
+            Some("acme"),
+            vec![],
+            vec!["manageWorkers"],
+            Some("team"),
+        ),
+        (
+            "platform",
+            None,
+            vec!["readStore"],
+            vec!["manageWorkers"],
+            Some("cache_permissions"),
+        ),
+        (
+            "platform",
+            None,
+            vec![],
+            vec!["createProject"],
+            Some("permissions"),
+        ),
+        (
+            "platform",
+            None,
+            vec![],
+            vec!["readSuperuser"],
+            Some("permissions"),
+        ),
+        (
+            "platform",
+            None,
+            vec![],
+            vec!["writeSuperuser"],
+            Some("permissions"),
+        ),
+    ] {
+        let mut config = base.clone();
+        config.users.get_mut("alice").unwrap().superuser = true;
+        let key = config.api_keys.get_mut("ci").unwrap();
+        key.team = Some(team.into());
+        key.project = project.map(str::to_owned);
+        key.cache_permissions = cache_permissions.into_iter().map(str::to_owned).collect();
+        key.permissions = permissions.into_iter().map(str::to_owned).collect();
+        let result = config.validate();
+        match field {
+            None => assert!(result.is_valid, "{:?}", result.errors),
+            Some(field) => assert!(
+                result
+                    .errors
+                    .iter()
+                    .any(|error| error.field == format!("api_keys.ci.{field}")),
+                "{:?}",
+                result.errors
+            ),
+        }
+    }
+    let mut duplicate = base;
+    duplicate
+        .api_keys
+        .insert("other".into(), duplicate.api_keys["ci"].clone());
+    assert!(
+        duplicate
+            .validate()
+            .errors
+            .iter()
+            .any(|error| error.message.contains("Duplicate API key name"))
+    );
+}
+
+#[test]
+fn state_memberships_reject_case_variant_duplicate_users() {
+    for reverse in [false, true] {
+        let mut config: StateConfiguration = serde_json::from_str(WITHOUT_OPTIONAL_FIELDS).unwrap();
+        let mut members = vec![
+            serde_json::json!({ "user": "alice", "role": "Member" }),
+            serde_json::json!({ "user": "ALICE", "role": "Admin" }),
+        ];
+        if reverse {
+            members.reverse();
+        }
+        config.teams.insert(
+            "workers".into(),
+            serde_json::from_value(serde_json::json!({
+                "name": "workers", "display_name": "Workers", "members": members
+            }))
+            .unwrap(),
+        );
+        let result = config.validate();
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|error| error.field.starts_with("teams.workers.members")
+                    && error.message.contains("Duplicate member")),
+            "{:?}",
+            result.errors
+        );
+        config.teams.clear();
+        let mut members = vec![
+            serde_json::json!({ "user": "alice", "role": "View" }),
+            serde_json::json!({ "user": "ALICE", "role": "Admin" }),
+        ];
+        if reverse {
+            members.reverse();
+        }
+        config.projects.get_mut("acme").unwrap().members =
+            serde_json::from_value(serde_json::json!(members)).unwrap();
+        let result = config.validate();
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|error| error.field.starts_with("projects.acme.members")
+                    && error.message.contains("Duplicate member")),
+            "{:?}",
+            result.errors
+        );
+    }
 }
 
 #[test]

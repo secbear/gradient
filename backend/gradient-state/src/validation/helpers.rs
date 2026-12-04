@@ -5,8 +5,8 @@
  */
 
 use super::ValidationError;
-use crate::config::StateConfiguration;
-use std::collections::HashSet;
+use crate::config::{StateConfiguration, StateUser};
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct ErrorCollector {
     errors: Vec<ValidationError>,
@@ -58,15 +58,29 @@ impl ErrorCollector {
 
 pub(super) struct EntityLookup<'a> {
     pub(super) config: &'a StateConfiguration,
+    users_by_username: HashMap<String, &'a StateUser>,
+    team_names: HashSet<&'a str>,
 }
 
 impl<'a> EntityLookup<'a> {
     pub(super) fn new(config: &'a StateConfiguration) -> Self {
-        Self { config }
+        Self {
+            config,
+            users_by_username: config
+                .users
+                .values()
+                .map(|user| (user.username.to_lowercase(), user))
+                .collect(),
+            team_names: config
+                .teams
+                .values()
+                .map(|team| team.name.as_str())
+                .collect(),
+        }
     }
 
     pub(super) fn user_exists(&self, name: &str) -> bool {
-        self.config.users.contains_key(name)
+        self.users_by_username.contains_key(&name.to_lowercase())
     }
 
     /// Blank creator names leave the creator saved on the existing entity. Exports leave the creator blank when the creator is not an account in the state file.
@@ -75,9 +89,8 @@ impl<'a> EntityLookup<'a> {
     }
 
     pub(super) fn user_is_superuser(&self, name: &str) -> bool {
-        self.config
-            .users
-            .get(name)
+        self.users_by_username
+            .get(&name.to_lowercase())
             .is_some_and(|user| user.superuser)
     }
 
@@ -86,6 +99,6 @@ impl<'a> EntityLookup<'a> {
     }
 
     pub(super) fn team_exists(&self, name: &str) -> bool {
-        self.config.teams.contains_key(name)
+        self.team_names.contains(name)
     }
 }

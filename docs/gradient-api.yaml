@@ -18595,6 +18595,7 @@ components:
           - 'null'
           items:
             type: string
+      additionalProperties: false
     CreateFlakeInputOverrideRequest:
       type: object
       required:
@@ -22908,6 +22909,7 @@ components:
           - 'null'
           items:
             type: string
+      additionalProperties: false
     PatchCacheGrantRequest:
       type: object
       required:

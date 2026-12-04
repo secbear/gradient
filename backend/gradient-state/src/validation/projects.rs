@@ -38,7 +38,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             .filter(|r| r.project == project.name)
             .map(|r| r.name.as_str())
             .collect();
-        let mut member_users_seen: HashSet<&str> = HashSet::new();
+        let mut member_users_seen: HashSet<String> = HashSet::new();
         for member in &project.members {
             let builtin = matches!(member.role.as_str(), "Admin" | "Write" | "View");
             if !builtin && !declared_project_role_names.contains(member.role.as_str()) {
@@ -50,7 +50,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
                     ),
                 );
             }
-            if !member_users_seen.insert(member.user.as_str()) {
+            if !member_users_seen.insert(member.user.to_lowercase()) {
                 errors.push(
                     format!("projects.{}.members.{}.user", project.name, member.user),
                     format!(

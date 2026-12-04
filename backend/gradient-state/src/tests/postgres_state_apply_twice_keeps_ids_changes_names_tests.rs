@@ -9,7 +9,7 @@ use base64::{Engine, engine::general_purpose};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
 use gradient_types::*;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, IntoActiveModel};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, IntoActiveModel, Set};
 use serde_json::{Value, json};
 
 struct StateFileDeclaredProjectTaskCacheUuids {
@@ -98,6 +98,244 @@ async fn apply(
         .apply(db, &config.to_string(), true)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn team_api_key_state_apply_and_export_preserve_scope_identity_and_restrictions() {
+    let test_db = create_empty_test_postgres_database_with_built_in_admin_role_row().await;
+    let db = test_db.connection();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    let hash = "a".repeat(64);
+    state.write("api", "autoscaler", "key", &hash);
+    state.write_project_private_key("acme");
+    let mut config = json!({
+        "users": { "owner-slot": { "username": "admin", "name": "Admin", "email": "admin@x.io" } },
+        "teams": { "platform": { "name": "workers", "display_name": "Workers", "members": [{ "user": "ADMIN", "role": "Admin" }] } },
+        "api_keys": { "autoscaler": { "name": "autoscaler", "key_file": "k", "owned_by": "ADMIN", "permissions": ["manageWorkers"], "team": "workers" } }
+    });
+    state
+        .apply_validated(&db, &config.to_string(), true)
+        .await
+        .unwrap();
+    let key = test_db.rows::<EApi>().await.pop().unwrap();
+    let team = test_db.rows::<ETeam>().await.pop().unwrap();
+    assert_eq!(key.team, Some(team.id));
+    assert_eq!(key.key, format!("team:{hash}"));
+    assert!(key.managed);
+    assert_eq!(
+        key.permission,
+        gradient_types::permissions::Permission::ManageWorkers.bit()
+            | gradient_types::permissions::Permission::ViewProject.bit()
+    );
+    assert!(
+        gradient_db::api_keys::by_key_hash(&db, &hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let exported = crate::export_state(&db).await.unwrap();
+    assert_eq!(
+        exported.api_keys["autoscaler"].team.as_deref(),
+        Some("workers")
+    );
+    assert!(exported.api_keys["autoscaler"].cache_permissions.is_empty());
+
+    let mut restricted = key.into_active_model();
+    restricted.expires_at = Set(Some(now() + chrono::Duration::days(1)));
+    restricted.last_used_at = Set(now() - chrono::Duration::minutes(5));
+    restricted.allowed_ips = Set(Some(vec!["192.0.2.0/24".into()]));
+    let original = restricted.update(&db).await.unwrap();
+    let mut reassigned = config.clone();
+    reassigned["users"]["bob"] = json!({ "username": "bob", "name": "Bob", "email": "bob@x.io" });
+    reassigned["api_keys"]["autoscaler"]["owned_by"] = json!("bob");
+    state.write("api", "autoscaler", "key", &"b".repeat(64));
+    let error = state
+        .apply_validated(&db, &reassigned.to_string(), true)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("another owner"), "{error}");
+    assert_eq!(
+        test_db.rows::<EApi>().await,
+        std::slice::from_ref(&original)
+    );
+    state.write("api", "autoscaler", "key", &hash);
+    let cache = rows::cache_with_id(CacheId::now_v7(), "cache", original.owned_by)
+        .into_active_model()
+        .insert(&db)
+        .await
+        .unwrap();
+    test_db
+        .execute(&format!(
+            "CREATE FUNCTION fail_worker_after_key_update() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF EXISTS (SELECT 1 FROM api WHERE name = 'autoscaler' AND team IS NULL \
+                      AND permission = 0 AND cache_permission = {} AND key = '{hash}') THEN \
+             RAISE EXCEPTION 'observed key update before worker failure'; \
+           END IF; \
+           RAISE EXCEPTION 'key update was not observed'; \
+         END; $$; \
+         CREATE TRIGGER fail_worker_insert BEFORE INSERT ON team_worker \
+         FOR EACH ROW EXECUTE FUNCTION fail_worker_after_key_update();",
+            gradient_types::permissions::CachePermission::ReadStore.bit(),
+        ))
+        .await;
+    state.write("worker", "rollback", "token", "worker-token");
+    let mut failing = config.clone();
+    failing["api_keys"]["autoscaler"]["team"] = Value::Null;
+    failing["api_keys"]["autoscaler"]["permissions"] = json!([]);
+    failing["api_keys"]["autoscaler"]["cache_permissions"] = json!(["readStore"]);
+    failing["workers"] = json!({ "rollback": { "worker_id": "rollback", "display_name": "Rollback", "token_file": "k", "team": "workers" } });
+    let error = state
+        .apply_validated(&db, &failing.to_string(), true)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("observed key update before worker failure"),
+        "{error}"
+    );
+    assert_eq!(test_db.find::<EApi>(original.id).await.unwrap(), original);
+    for (team_pin, project_pin, cache_permissions, permissions, expected_mask) in [
+        (None, None, vec!["readStore"], vec![], 0),
+        (
+            Some("workers"),
+            None,
+            vec![],
+            vec!["manageWorkers"],
+            original.permission,
+        ),
+        (
+            None,
+            Some("acme"),
+            vec![],
+            vec!["viewProject"],
+            gradient_types::permissions::Permission::ViewProject.bit(),
+        ),
+    ] {
+        if project_pin.is_some() {
+            config["projects"] = json!({ "acme": { "name": "acme", "display_name": "ACME", "private_key_file": "k", "public": false, "created_by": "admin" } });
+        }
+        config["api_keys"]["autoscaler"]["team"] = json!(team_pin);
+        config["api_keys"]["autoscaler"]["project"] = json!(project_pin);
+        config["api_keys"]["autoscaler"]["cache_permissions"] = json!(cache_permissions);
+        config["api_keys"]["autoscaler"]["permissions"] = json!(permissions);
+        state
+            .apply_validated(&db, &config.to_string(), true)
+            .await
+            .unwrap();
+        let current = test_db.find::<EApi>(original.id).await.unwrap();
+        assert_eq!(current.team, team_pin.map(|_| team.id));
+        assert_eq!(
+            current.key,
+            if team_pin.is_some() {
+                format!("team:{hash}")
+            } else {
+                hash.clone()
+            }
+        );
+        assert_eq!(current.project.is_some(), project_pin.is_some());
+        assert!(current.cache.is_none());
+        assert_eq!(current.permission, expected_mask);
+        assert_eq!(
+            (
+                current.owned_by,
+                current.created_at,
+                current.last_used_at,
+                current.expires_at,
+                current.revoked_at,
+                &current.allowed_ips,
+            ),
+            (
+                original.owned_by,
+                original.created_at,
+                original.last_used_at,
+                original.expires_at,
+                original.revoked_at,
+                &original.allowed_ips,
+            )
+        );
+        let exported = crate::export_state(&db).await.unwrap();
+        assert_eq!(exported.api_keys["autoscaler"].team.as_deref(), team_pin);
+        assert_eq!(
+            exported.api_keys["autoscaler"].project.as_deref(),
+            project_pin
+        );
+        assert_eq!(
+            exported.api_keys["autoscaler"].cache_permissions,
+            cache_permissions
+        );
+        if !cache_permissions.is_empty() {
+            let mut cached = current.into_active_model();
+            cached.cache = Set(Some(cache.id));
+            cached.update(&db).await.unwrap();
+        }
+    }
+    let mut revoked = test_db
+        .find::<EApi>(original.id)
+        .await
+        .unwrap()
+        .into_active_model();
+    revoked.revoked_at = Set(Some(now()));
+    let revoked_at = revoked.update(&db).await.unwrap().revoked_at;
+    state
+        .apply_validated(&db, &config.to_string(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        test_db.find::<EApi>(original.id).await.unwrap().revoked_at,
+        revoked_at
+    );
+    assert!(
+        !crate::export_state(&db)
+            .await
+            .unwrap()
+            .api_keys
+            .contains_key("autoscaler")
+    );
+    config["api_keys"] = json!({});
+    state
+        .apply_validated(&db, &config.to_string(), false)
+        .await
+        .unwrap();
+    assert!(test_db.find::<EApi>(original.id).await.is_none());
+    test_db.finish().await;
+}
+
+#[tokio::test]
+async fn state_export_refuses_api_keys_whose_names_collide_across_owners() {
+    let test_db = create_empty_test_postgres_database_with_built_in_admin_role_row().await;
+    let db = test_db.connection();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    apply(
+        &state,
+        &db,
+        &json!({
+            "users": {
+                "alice": { "username": "alice", "name": "Alice", "email": "alice@x.io" },
+                "bob": { "username": "bob", "name": "Bob", "email": "bob@x.io" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    for (index, owner) in test_db.rows::<EUser>().await.iter().enumerate() {
+        MApi {
+            id: ApiId::now_v7(),
+            owned_by: owner.id,
+            name: "automation".into(),
+            key: format!("{index:064x}"),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&db)
+        .await
+        .unwrap();
+    }
+    let error = crate::export_state(&db).await.unwrap_err();
+    assert!(error.to_string().contains("automation"), "{error}");
+    assert!(error.to_string().contains("multiple owners"), "{error}");
+    test_db.finish().await;
 }
 
 #[tokio::test]

@@ -69,7 +69,8 @@ mod tests {
      {
         let db = TestDatabase::create().await;
         let connection = db.connection();
-        db.execute("DELETE FROM seaql_migrations").await;
+        db.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+            .await;
 
         let (first, second) = tokio::join!(
             bring_database_schema_up_to_date(&connection),
@@ -92,7 +93,11 @@ mod tests {
     async fn starting_instance_waits_for_schema_preparation_lock() {
         let db = TestDatabase::create().await;
         let connection = db.connection();
-        db.execute("DELETE FROM seaql_migrations").await;
+        db.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+            .await;
+        Migrator::install(&connection)
+            .await
+            .expect("empty migration history table");
         let lock = take_schema_preparation_lock(&connection)
             .await
             .expect("test: acquire lock for schema preparation");

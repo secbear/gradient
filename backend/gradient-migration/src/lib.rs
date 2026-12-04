@@ -19,6 +19,7 @@ mod m20270117_000000_set_derivation_fillfactor_and_drop_unused_phase_event_subje
 mod m20270118_000000_drop_build_attempt_build_job_foreign_key_and_index_concurrently;
 mod m20270119_000000_add_exec_job_waits_for_entry_points;
 mod m20270120_000000_keep_derivation_metric_rows_after_derivation_deletion;
+mod m20270121_000000_team_api_keys;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -89,6 +90,7 @@ impl MigratorTrait for Migrator {
             ),
             Box::new(m20270119_000000_add_exec_job_waits_for_entry_points::Migration),
             Box::new(m20270120_000000_keep_derivation_metric_rows_after_derivation_deletion::Migration),
+            Box::new(m20270121_000000_team_api_keys::Migration),
         ]
     }
 }

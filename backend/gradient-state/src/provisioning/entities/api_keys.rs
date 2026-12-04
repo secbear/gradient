@@ -6,7 +6,7 @@
 
 use super::super::DynError;
 use super::super::StateApplicator;
-use super::super::{parse_api_key_hash, read_credential};
+use super::super::{lookup_id, parse_api_key_hash, read_credential};
 use crate::config::*;
 use anyhow::Result;
 use gradient_entity::*;
@@ -22,18 +22,52 @@ impl<'a> StateApplicator<'a> {
     pub(crate) async fn apply_api_keys(
         &self,
         state_api_keys: &HashMap<String, StateApiKey>,
+        team_ids: &HashMap<String, TeamId>,
     ) -> Result<(), DynError> {
         let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
         let project_lookup = self.project_lookup().await?;
         let now = now();
 
         for state_api_key in state_api_keys.values() {
+            if state_api_key.team.is_some()
+                && (state_api_key.project.is_some() || !state_api_key.cache_permissions.is_empty())
+            {
+                return Err(format!(
+                    "API key '{}' cannot combine a team pin with a project pin or cache permissions",
+                    state_api_key.name
+                )
+                .into());
+            }
+            let pinned_team = state_api_key
+                .team
+                .as_ref()
+                .map(|name| lookup_id(team_ids, name, "Team"))
+                .transpose()?;
+            let managed_keys = api::Entity::find()
+                .filter(api::Column::Name.eq(&state_api_key.name))
+                .filter(api::Column::Managed.eq(true))
+                .all(self.db)
+                .await?;
             let Some(owned_by_id) = state_users.resolve_username_to_user_id(
                 &state_api_key.owned_by,
                 &format!("API key '{}' owner", state_api_key.name),
             ) else {
+                if !managed_keys.is_empty() {
+                    return Err(format!(
+                        "Cannot resolve the owner of existing state-managed API key '{}'.",
+                        state_api_key.name
+                    )
+                    .into());
+                }
                 continue;
             };
+
+            if managed_keys.iter().any(|key| key.owned_by != owned_by_id) {
+                return Err(format!(
+                    "State-managed API key '{}' already belongs to another owner. Use a new name and secret instead.",
+                    state_api_key.name
+                ).into());
+            }
 
             let mask = project_permission_bitmask_from_wire_names(state_api_key)?;
             let cache_mask = parse_cache_permission_names_to_bitmask(state_api_key)?;
@@ -63,6 +97,11 @@ impl<'a> StateApplicator<'a> {
                 "API key file",
             )?;
             let key_hash = parse_api_key_hash(&key_value, &key_path)?;
+            let key_verifier = if pinned_team.is_some() {
+                gradient_db::api_keys::team_key_verifier(&key_hash)
+            } else {
+                key_hash
+            };
 
             let existing_api_key = api::Entity::find()
                 .filter(api::Column::Name.eq(&state_api_key.name))
@@ -77,11 +116,15 @@ impl<'a> StateApplicator<'a> {
                     mask,
                 );
                 let mut api_key: api::ActiveModel = api_key_model.into();
-                api_key.key = Set(key_hash);
+                api_key.key = Set(key_verifier);
                 api_key.managed = Set(true);
                 api_key.permission = Set(mask);
                 api_key.cache_permission = Set(cache_mask);
                 api_key.project = Set(pinned_project);
+                api_key.team = Set(pinned_team);
+                if pinned_team.is_some() {
+                    api_key.cache = Set(None);
+                }
                 api_key.update(self.db).await?;
                 tracing::info!(name = %state_api_key.name, "Updated managed API key");
             } else {
@@ -89,13 +132,14 @@ impl<'a> StateApplicator<'a> {
                     id: ApiId::now_v7(),
                     owned_by: owned_by_id,
                     name: state_api_key.name.clone(),
-                    key: key_hash,
+                    key: key_verifier,
                     last_used_at: now,
                     created_at: now,
                     managed: true,
                     permission: mask,
                     cache_permission: cache_mask,
                     project: pinned_project,
+                    team: pinned_team,
                     ..Default::default()
                 }
                 .into_active_model();
@@ -193,17 +237,21 @@ mod tests {
         };
 
         let applied = app
-            .apply_api_keys(&HashMap::from([(
-                "ci".to_string(),
-                StateApiKey {
-                    name: "ci".into(),
-                    key_file: String::new(),
-                    owned_by: owner.username.clone(),
-                    permissions: Vec::new(),
-                    cache_permissions: vec!["readStore".into(), "writeStore".into()],
-                    project: None,
-                },
-            )]))
+            .apply_api_keys(
+                &HashMap::from([(
+                    "ci".to_string(),
+                    StateApiKey {
+                        name: "ci".into(),
+                        key_file: String::new(),
+                        owned_by: owner.username.clone(),
+                        permissions: Vec::new(),
+                        cache_permissions: vec!["readStore".into(), "writeStore".into()],
+                        project: None,
+                        team: None,
+                    },
+                )]),
+                &HashMap::new(),
+            )
             .await;
         std::fs::remove_dir_all(&credentials_dir).unwrap();
         applied.unwrap();

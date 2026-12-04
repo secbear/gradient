@@ -1314,7 +1314,7 @@
 
       owned_by = mkOption {
         type = types.str;
-        description = "User name of the key's owner.";
+        description = "User name of the key's owner; existing managed keys cannot change owners.";
       };
 
       permissions = mkOption {
@@ -1322,7 +1322,7 @@
         default = [ ];
         example = [ "viewProject" "triggerEvaluation" ];
         description = ''
-          The key can grant permissions as camelCase identifiers such as `viewProject`, `triggerEvaluation`, `editTask`, or `manageMembers`. Keep at least one of `permissions` and `cache_permissions` non-empty. All of them appear in `GET /user/keys/permissions`. Permission sets in Gradient always include `viewProject`. The key can create projects through `createProject`, if `project = null` is present and not otherwise. A key can use the superuser permissions of the owner through `readSuperuser` for GET, HEAD and OPTIONS requests. A key can use those permissions through `writeSuperuser` for all other requests. Both `project = null` on the key and `superuser = true` on the owner are necessary for that use. The shell, console and port forward of exec jobs need `openJobTerminal`.
+          The key can grant permissions as camelCase identifiers such as `viewProject`, `triggerEvaluation`, `editTask`, or `manageMembers`. Keep at least one of `permissions` and `cache_permissions` non-empty. All of them appear in `GET /user/keys/permissions`. Permission sets in Gradient always include `viewProject`. The key can create projects through `createProject` only when both `project` and `team` are `null`. A key can use the superuser permissions of the owner through `readSuperuser` for GET, HEAD and OPTIONS requests. A key can use those permissions through `writeSuperuser` for all other requests. Both pins must be `null` and the owner must have `superuser = true` for that use. The shell, console and port forward of exec jobs need `openJobTerminal`.
         '';
       };
 
@@ -1331,7 +1331,7 @@
         default = [ ];
         example = [ "readStore" ];
         description = ''
-          A key can receive cache permissions `viewCache`, `readStore`, `writeStore`, `manageCacheSettings`, `manageCacheKeys`, `manageUpstreamCaches`, `manageCacheMembers`, `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks` or `deleteCache`. The key can get these permissions on every cache where the owner of the key has a role. The role of the owner in that cache can limit those permissions. Only keys with `project = null` can have cache permissions.
+          A key can receive cache permissions `viewCache`, `readStore`, `writeStore`, `manageCacheSettings`, `manageCacheKeys`, `manageUpstreamCaches`, `manageCacheMembers`, `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks` or `deleteCache`. The key can get these permissions on every cache where the owner of the key has a role. The role of the owner in that cache can limit those permissions. Both `project` and `team` must be `null` for cache permissions.
         '';
       };
 
@@ -1340,8 +1340,14 @@
         default = null;
         description = ''
           Project the key is restricted to. `null` allows every project the owner is a member
-          of.
+          of, unless the key is pinned to a team.
         '';
+      };
+
+      team = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Team the key is restricted to; cannot be combined with a project pin or cache permissions.";
       };
     };
   });

@@ -24,7 +24,7 @@ use gradient_types::permissions::{
 use gradient_types::triggers::TriggerConfig;
 use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 const SECRET_KEYS: &[&str] = &[
     "password_file",
@@ -329,23 +329,18 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         if k.revoked_at.is_some() || k.cache.is_some() {
             continue;
         }
-        config.api_keys.insert(
-            k.name.clone(),
-            StateApiKey {
-                name: k.name.clone(),
-                key_file: String::new(),
-                owned_by: name_or_blank(&username, k.owned_by),
-                permissions: mask_to_vec(k.permission)
-                    .into_iter()
-                    .map(|p| p.as_wire_name().to_string())
-                    .collect(),
-                cache_permissions: cache_mask_to_vec(k.cache_permission)
-                    .into_iter()
-                    .map(|p| p.as_wire_name().to_string())
-                    .collect(),
-                project: k.project.and_then(|id| project_name.get(&id).cloned()),
-            },
-        );
+        let exported = export_api_key(k, &username, &project_name, &team_name)?;
+        match config.api_keys.entry(k.name.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(exported);
+            }
+            Entry::Occupied(_) => {
+                return Err(DbErr::Custom(format!(
+                    "API key name '{}' is shared by multiple owners and cannot be exported",
+                    k.name
+                )));
+            }
+        }
     }
 
     let mut worker_projects: HashMap<String, Vec<String>> = HashMap::new();
@@ -490,6 +485,40 @@ fn export_task(
         git_host_connection: None,
         report_status: task.report_status,
     }
+}
+
+fn export_api_key(
+    key: &gradient_entity::api::Model,
+    username: &HashMap<UserId, String>,
+    project_name: &HashMap<ProjectId, String>,
+    team_name: &HashMap<TeamId, String>,
+) -> Result<StateApiKey, DbErr> {
+    let team = key
+        .team
+        .map(|id| {
+            team_name.get(&id).cloned().ok_or_else(|| {
+                DbErr::Custom(format!(
+                    "Team '{id}' referenced by API key '{}' not found during state export",
+                    key.name
+                ))
+            })
+        })
+        .transpose()?;
+    Ok(StateApiKey {
+        name: key.name.clone(),
+        key_file: String::new(),
+        owned_by: name_or_blank(username, key.owned_by),
+        permissions: mask_to_vec(key.permission)
+            .into_iter()
+            .map(|p| p.as_wire_name().to_string())
+            .collect(),
+        cache_permissions: cache_mask_to_vec(key.cache_permission)
+            .into_iter()
+            .map(|p| p.as_wire_name().to_string())
+            .collect(),
+        project: key.project.and_then(|id| project_name.get(&id).cloned()),
+        team,
+    })
 }
 
 fn export_team(
@@ -826,6 +855,71 @@ mod tests {
     use super::*;
     use gradient_types::triggers::TriggerType;
     use serde_json::json;
+
+    #[test]
+    fn api_key_export_preserves_team_and_native_cache_permissions() {
+        let user = UserId::now_v7();
+        let project = ProjectId::now_v7();
+        let team = TeamId::now_v7();
+        let usernames = HashMap::from([(user, "alice".into())]);
+        let projects = HashMap::from([(project, "acme".into())]);
+        let teams = HashMap::from([(team, "platform".into())]);
+        for (
+            project_pin,
+            team_pin,
+            cache_permission,
+            expected_project,
+            expected_team,
+            expected_cache,
+        ) in [
+            (
+                None,
+                None,
+                gradient_types::permissions::CachePermission::ReadStore.bit(),
+                None,
+                None,
+                vec!["readStore"],
+            ),
+            (Some(project), None, 0, Some("acme"), None, vec![]),
+            (None, Some(team), 0, None, Some("platform"), vec![]),
+        ] {
+            let key = gradient_entity::api::Model {
+                name: "automation".into(),
+                owned_by: user,
+                permission: gradient_types::permissions::Permission::ManageWorkers.bit(),
+                project: project_pin,
+                team: team_pin,
+                cache_permission,
+                ..Default::default()
+            };
+            let exported = export_api_key(&key, &usernames, &projects, &teams).unwrap();
+            let wire = serde_json::to_value(exported).unwrap();
+            assert_eq!(
+                wire,
+                json!({
+                    "name": "automation", "key_file": "", "owned_by": "alice",
+                    "permissions": ["manageWorkers"], "cache_permissions": expected_cache,
+                    "project": expected_project, "team": expected_team
+                })
+            );
+            let reread: StateApiKey = serde_json::from_value(wire).unwrap();
+            assert_eq!(reread.team.as_deref(), expected_team);
+        }
+    }
+
+    #[test]
+    fn api_key_export_rejects_a_missing_team_name() {
+        let team = TeamId::now_v7();
+        let key = gradient_entity::api::Model {
+            name: "automation".into(),
+            team: Some(team),
+            ..Default::default()
+        };
+        let error =
+            export_api_key(&key, &HashMap::new(), &HashMap::new(), &HashMap::new()).unwrap_err();
+        assert!(error.to_string().contains("automation"), "{error}");
+        assert!(error.to_string().contains(&team.to_string()), "{error}");
+    }
 
     #[test]
     fn export_team_worker_names_its_team() {

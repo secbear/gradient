@@ -86,4 +86,28 @@ mod tests {
         assert!(!err.contains("m5_index"), "{err}");
         assert!(err.contains("older than the database"), "{err}");
     }
+
+    #[test]
+    fn team_key_migration_prevents_starting_the_previous_binary() {
+        use gradient_migration::{Migrator, MigratorTrait};
+
+        let migrations = Migrator::migrations();
+        let known: Vec<String> = migrations
+            .iter()
+            .map(|migration| migration.name().to_owned())
+            .collect();
+        let team_migration = known
+            .iter()
+            .find(|name| name.ends_with("_team_api_keys"))
+            .unwrap();
+        let applied = known.iter().cloned().collect();
+        let previous: Vec<String> = known
+            .iter()
+            .filter(|name| *name != team_migration)
+            .cloned()
+            .collect();
+        let error = require_known_migrations(&applied, &previous).unwrap_err();
+        assert!(error.to_string().contains(team_migration), "{error}");
+        assert!(require_known_migrations(&applied, &known).is_ok());
+    }
 }

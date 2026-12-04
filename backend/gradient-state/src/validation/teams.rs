@@ -13,7 +13,14 @@ const PROJECT_ROLES: [&str; 3] = ["Admin", "Write", "View"];
 pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
     let config = lookup.config;
 
-    for team in config.teams.values() {
+    let mut team_names = HashSet::new();
+    for (label, team) in &config.teams {
+        if !team_names.insert(&team.name) {
+            errors.push(
+                format!("teams.{label}.name"),
+                format!("Duplicate team name '{}'", team.name),
+            );
+        }
         errors.record_input_error_at_field(
             format!("teams.{}.name", team.name),
             check_index_name(&team.name),
@@ -30,7 +37,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             if !matches!(member.role.as_str(), "Admin" | "Member") {
                 errors.push(format!("{field}.role"), "Role must be Admin or Member");
             }
-            if !seen.insert(member.user.as_str()) {
+            if !seen.insert(member.user.to_lowercase()) {
                 errors.push(
                     format!("{field}.user"),
                     format!("Duplicate member entry for user '{}'", member.user),

@@ -25,6 +25,7 @@ pub struct ApiKeyRequest {
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateApiKeyRequest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,6 +44,7 @@ pub struct CreateApiKeyRequest {
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PatchApiKeyRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -81,6 +83,59 @@ pub struct ApiKeyInfo {
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
     pub allowed_ips: Vec<String>,
+}
+
+#[cfg(test)]
+mod api_key_request_tests {
+    use super::{CreateApiKeyRequest, PatchApiKeyRequest};
+    use serde_json::json;
+    use utoipa::PartialSchema;
+
+    #[test]
+    fn unknown_key_scope_fields_are_not_discarded() {
+        for field in ["team", "scope"] {
+            let mut body = json!({ "name": "autoscaler", "permissions": ["manageWorkers"] });
+            body[field] = json!("workers");
+            assert!(serde_json::from_value::<CreateApiKeyRequest>(body.clone()).is_err());
+            assert!(serde_json::from_value::<PatchApiKeyRequest>(body).is_err());
+        }
+        for schema in [CreateApiKeyRequest::schema(), PatchApiKeyRequest::schema()] {
+            assert_eq!(
+                serde_json::to_value(schema).unwrap()["additionalProperties"],
+                json!(false)
+            );
+        }
+    }
+
+    #[test]
+    fn declared_key_fields_and_patch_pin_semantics_are_preserved() {
+        let minimal: CreateApiKeyRequest = serde_json::from_value(json!({ "name": "ci" })).unwrap();
+        assert_eq!(
+            serde_json::to_value(minimal).unwrap(),
+            json!({
+                "name": "ci", "permissions": [], "cache_permissions": []
+            })
+        );
+        let wire = json!({
+            "name": "ci", "expires_in_days": 7, "permissions": ["viewProject"],
+            "cache_permissions": [], "project": "acme", "allowed_ips": ["192.0.2.0/24"]
+        });
+        let request: CreateApiKeyRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        let patch: PatchApiKeyRequest = serde_json::from_value(json!({
+            "project": null, "cache": "cache", "permissions": [],
+            "cache_permissions": ["readStore"], "allowed_ips": []
+        }))
+        .unwrap();
+        assert_eq!(patch.project, Some(None));
+        assert_eq!(
+            patch.cache.as_ref().and_then(Option::as_deref),
+            Some("cache")
+        );
+        let empty: PatchApiKeyRequest = serde_json::from_value(json!({})).unwrap();
+        assert!(empty.project.is_none());
+        assert!(empty.cache.is_none());
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]

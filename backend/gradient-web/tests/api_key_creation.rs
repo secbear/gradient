@@ -31,6 +31,39 @@ fn signed_in_owner_without_key_named_like_request() -> (MockDatabase, SessionId)
 }
 
 #[tokio::test]
+async fn unsupported_key_scope_fields_are_rejected_before_credential_writes() {
+    for field in ["team", "scope"] {
+        for method in ["POST", "PATCH"] {
+            let session_id = SessionId::now_v7();
+            let conn = with_auth(mock_db(), session_id).into_connection();
+            let server = make_test_server(conn.clone());
+            let mut body = json!({ "name": "autoscaler", "permissions": ["manageWorkers"] });
+            body[field] = json!("workers");
+            let path = format!("/api/v1/user/keys/{}", ApiId::now_v7());
+            let request = if method == "POST" {
+                server.post("/api/v1/user/keys")
+            } else {
+                server.patch(&path)
+            };
+            let res = request
+                .add_header("authorization", bearer(session_id))
+                .json(&body)
+                .await;
+            res.assert_status(StatusCode::BAD_REQUEST);
+            assert!(
+                all_statements(conn.into_transaction_log())
+                    .iter()
+                    .all(
+                        |statement| !statement.sql.starts_with("INSERT INTO \"api\"")
+                            && !statement.sql.starts_with("UPDATE \"api\"")
+                    ),
+                "{method} with {field}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn project_pinned_key_cannot_grant_a_permission_the_owner_lacks() {
     let (db, session_id) = signed_in_owner_without_key_named_like_request();
     let db = db.append_query_results([vec![project()]]);

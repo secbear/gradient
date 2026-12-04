@@ -73,6 +73,27 @@ impl TemporaryCredentialsDirectoryAndCryptSecretWithStateApply {
         )
         .await
     }
+
+    pub(super) async fn apply_validated(
+        &self,
+        db: &DatabaseConnection,
+        state_json: &str,
+        delete_state: bool,
+    ) -> Result<(), DynError> {
+        let state_file = self.credentials.path().join("state.json");
+        fs::write(&state_file, state_json).unwrap();
+        let crypt_secret = self.credentials.path().join("crypt_secret");
+        crate::load_and_apply_state(
+            db,
+            Some(state_file.to_str().unwrap()),
+            crypt_secret.to_str().unwrap(),
+            self.credentials.path(),
+            delete_state,
+            false,
+            &gradient_util::http_validation::UserUrlDestinationAllowlist::default(),
+        )
+        .await
+    }
 }
 
 async fn insert_publicly_registered_account_with_password_hash(
@@ -94,6 +115,55 @@ async fn insert_publicly_registered_account_with_password_hash(
 
 async fn reload(test_db: &TestDatabase, user: &MUser) -> MUser {
     test_db.find::<EUser>(user.id).await.unwrap()
+}
+
+#[tokio::test]
+async fn team_key_cannot_be_assigned_to_an_account_from_another_origin() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let owner =
+        insert_publicly_registered_account_with_password_hash(&db, "bob", "bob@self.io").await;
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    state.write("api", "autoscaler", "key", &"a".repeat(64));
+    let mut config = serde_json::json!({
+        "users": { "owner-slot": { "username": "bob", "name": "Bob", "email": "bob@state.io" } },
+        "teams": { "team-slot": { "name": "workers", "display_name": "Workers", "members": [{ "user": "BOB", "role": "Admin" }] } },
+        "api_keys": { "autoscaler": { "name": "autoscaler", "key_file": "k", "owned_by": "BOB", "team": "workers", "permissions": ["manageWorkers"] } }
+    });
+    state
+        .apply_validated(&db, &config.to_string(), false)
+        .await
+        .unwrap();
+    assert!(test_db.rows::<EApi>().await.is_empty());
+    assert!(test_db.rows::<ETeamUser>().await.is_empty());
+    assert_eq!(
+        reload(&test_db, &owner).await.account_origin,
+        AccountOrigin::PublicRegistration
+    );
+    config["users"]["alice"] =
+        serde_json::json!({ "username": "alice", "name": "Alice", "email": "alice@state.io" });
+    config["api_keys"]["autoscaler"]["owned_by"] = serde_json::json!("alice");
+    config["api_keys"]["autoscaler"]["team"] = serde_json::Value::Null;
+    state
+        .apply_validated(&db, &config.to_string(), false)
+        .await
+        .unwrap();
+    let original = test_db.rows::<EApi>().await.pop().unwrap();
+    assert!(original.team.is_none());
+    assert!(original.is_usable_at(now()));
+    config["api_keys"]["autoscaler"]["owned_by"] = serde_json::json!("BOB");
+    config["api_keys"]["autoscaler"]["team"] = serde_json::json!("workers");
+    state.write("api", "autoscaler", "key", &"b".repeat(64));
+    let error = state
+        .apply_validated(&db, &config.to_string(), false)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Cannot resolve the owner"),
+        "{error}"
+    );
+    assert_eq!(test_db.rows::<EApi>().await, [original]);
+    test_db.finish().await;
 }
 
 #[tokio::test]

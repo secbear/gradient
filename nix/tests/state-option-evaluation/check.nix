@@ -62,6 +62,12 @@ let
     };
   };
 in
+assert (evaluateGradientStateModuleWithState {
+  api_keys.scaler = { key_file = "/run/keys/scaler"; owned_by = "admin"; team = "platform"; permissions = [ "manageWorkers" ]; };
+}).services.gradient.state.api_keys.scaler.team == "platform";
+assert (evaluateGradientStateModuleWithState {
+  api_keys.scaler = { key_file = "/run/keys/scaler"; owned_by = "admin"; permissions = [ "manageWorkers" ]; };
+}).services.gradient.state.api_keys.scaler.team == null;
 assert failedAssertionMessages (taskWithWildcard [ "packages.x86_64-linux.*" ]) == [ ];
 assert failsWith (taskWithWildcard "packages.x86_64-linux.*,checks.x86_64-linux.*")
   [ "services.gradient.state.tasks.web.wildcard" "list of patterns" ];

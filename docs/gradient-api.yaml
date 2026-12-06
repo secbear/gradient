@@ -14323,6 +14323,58 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+    delete:
+      tags:
+      - teams
+      summary: Remove the original worker registration
+      description: Requires the originating team API key, saved registration scope and current team Admin authority. Removes only the original unmanaged, non-CI worker with its original credential; replacement returns 409 and a busy worker returns retryable 503. Returns the retained deleted receipt, including on repeat deletion, never a token. This unregisters the worker without draining builds or deleting external infrastructure; success does not acknowledge disconnection or job completion. A missing receipt does not rule out an in-flight registration.
+      operationId: deleteTeamWorkerRegistration
+      parameters:
+      - name: team
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: request_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: team_id
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/TeamId'
+      - name: api_key_id
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      - name: user_id
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/UserId'
+      responses:
+        '200':
+          description: Deleted registration receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/TeamWorkerRegistrationReceipt'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/teams/{team}/workers/{worker_id}:
     delete:
       tags:

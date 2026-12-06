@@ -5,7 +5,8 @@
  */
 
 use gradient_types::*;
-use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait};
+use sea_orm::sea_query::{LockBehavior, LockType};
+use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QuerySelect};
 use uuid::Uuid;
 
 pub async fn by_request<C: ConnectionTrait>(
@@ -30,6 +31,33 @@ pub async fn with_worker_by_request<C: ConnectionTrait>(
         .find_also_related(gradient_entity::team_worker::Entity)
         .one(db)
         .await
+}
+
+/// Lock the original worker without waiting before assessing a registration for removal.
+pub async fn with_locked_worker_by_request(
+    tx: &DatabaseTransaction,
+    team: TeamId,
+    api_key: ApiId,
+    request_id: Uuid,
+) -> Result<Option<(MTeamWorkerRegistrationReceipt, Option<MTeamWorker>)>, DbErr> {
+    let Some(receipt) = by_request(tx, team, api_key, request_id).await? else {
+        return Ok(None);
+    };
+    let worker = match receipt.worker {
+        Some(worker) => {
+            // State can hold this worker while deleting the team locked by the caller.
+            ETeamWorker::find_by_id(worker)
+                .lock_with_behavior(LockType::Update, LockBehavior::Nowait)
+                .one(tx)
+                .await?
+        }
+        None => None,
+    };
+    // Concurrent deletion or an ID change can update the receipt's foreign key.
+    // Do not lock the receipt first: worker deletion needs it for ON DELETE SET NULL.
+    Ok(by_request(tx, team, api_key, request_id)
+        .await?
+        .map(|receipt| (receipt, worker)))
 }
 
 /// Insert the receipt in the same transaction as the worker registration.

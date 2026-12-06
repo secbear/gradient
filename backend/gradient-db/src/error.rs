@@ -16,6 +16,18 @@ pub enum MissingRow {
     ActiveAdminTask,
 }
 
+/// Whether PostgreSQL refused a non-waiting lock or a lock timeout elapsed.
+pub fn lock_unavailable(err: &DbErr) -> bool {
+    let (DbErr::Query(RuntimeErr::SqlxError(e)) | DbErr::Exec(RuntimeErr::SqlxError(e))) = err
+    else {
+        return false;
+    };
+
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|code| code == "55P03")
+}
+
 /// Warning logs omit the Postgres message, since that message can contain a literal value
 /// written into the SQL statement.
 pub fn database_error_kind_text_and_sqlstate_for_warning_log(

@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::error::lock_unavailable;
 use gradient_types::DerivationId;
-use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, RuntimeErr, Value};
+use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, Value};
 
 fn lock_shared_builds_sql(with_dependencies: bool) -> String {
     let (with, filter) = crate::graph::shared_build_guard::advisory_filter("$1", with_dependencies);
@@ -91,17 +92,6 @@ pub async fn try_lock_shared_builds<'txn>(
         Err(e) if lock_unavailable(&e) => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-pub(crate) fn lock_unavailable(err: &DbErr) -> bool {
-    let (DbErr::Query(RuntimeErr::SqlxError(e)) | DbErr::Exec(RuntimeErr::SqlxError(e))) = err
-    else {
-        return false;
-    };
-
-    e.as_database_error()
-        .and_then(|d| d.code())
-        .is_some_and(|code| code == "55P03")
 }
 
 /// Dependencies' keys are held shared until commit.

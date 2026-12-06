@@ -43,6 +43,10 @@ enum RegistrationRefusal {
     RequestNotFound,
     #[error("This registration request already has different worker settings.")]
     RequestChanged,
+    #[error("The original worker registration has been replaced.")]
+    RegistrationReplaced,
+    #[error("The worker registration is busy. Retry with the same request ID and saved scope.")]
+    RegistrationBusy,
     #[error("{0}")]
     InvalidWorkerUrl(String),
 }
@@ -52,7 +56,8 @@ impl Refusal for RegistrationRefusal {
         match self {
             Self::TeamKeyRequired | Self::ScopeChanged => RefusalStatus::Forbidden,
             Self::RequestNotFound => RefusalStatus::NotFound,
-            Self::RequestChanged => RefusalStatus::Conflict,
+            Self::RequestChanged | Self::RegistrationReplaced => RefusalStatus::Conflict,
+            Self::RegistrationBusy => RefusalStatus::ServiceUnavailable,
             Self::InvalidWorkerUrl(_) => RefusalStatus::BadRequest,
         }
     }
@@ -67,11 +72,11 @@ fn credential_fingerprint(verifier: &str) -> String {
     hex::encode(Sha256::digest(verifier.as_bytes()))
 }
 
-fn public_receipt(snapshot: RegistrationSnapshot) -> TeamWorkerRegistrationReceipt {
+fn registration_status(snapshot: &RegistrationSnapshot) -> TeamWorkerRegistrationStatus {
     let RegistrationSnapshot { receipt, worker } = snapshot;
-    let registration_status = if receipt.worker.is_none() {
+    if receipt.worker.is_none() {
         TeamWorkerRegistrationStatus::Deleted
-    } else if worker.is_some_and(|worker| {
+    } else if worker.as_ref().is_some_and(|worker| {
         Some(worker.id) == receipt.worker
             && worker.team == receipt.team
             && worker.worker_id == receipt.worker_id
@@ -82,7 +87,12 @@ fn public_receipt(snapshot: RegistrationSnapshot) -> TeamWorkerRegistrationRecei
         TeamWorkerRegistrationStatus::Current
     } else {
         TeamWorkerRegistrationStatus::Replaced
-    };
+    }
+}
+
+fn public_receipt(snapshot: RegistrationSnapshot) -> TeamWorkerRegistrationReceipt {
+    let registration_status = registration_status(&snapshot);
+    let receipt = snapshot.receipt;
     TeamWorkerRegistrationReceipt {
         request_id: receipt.request_id,
         worker_id: receipt.worker_id,
@@ -239,6 +249,106 @@ pub async fn get_team_worker_registration_receipt(
     .await?
     .ok_or(RegistrationRefusal::RequestNotFound)?;
     Ok(ok_json(public_receipt(receipt)))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/teams/{team}/workers/registrations/{request_id}",
+    operation_id = "deleteTeamWorkerRegistration",
+    tag = "teams",
+    summary = "Remove the original worker registration",
+    description = "Requires the originating team API key, saved registration scope and current team Admin authority. Removes only the original unmanaged, non-CI worker with its original credential; replacement returns 409 and a busy worker returns retryable 503. Returns the retained deleted receipt, including on repeat deletion, never a token. This unregisters the worker without draining builds or deleting external infrastructure; success does not acknowledge disconnection or job completion. A missing receipt does not rule out an in-flight registration.",
+    params(TeamPath, ("request_id" = Uuid, Path), TeamWorkerRegistrationScope),
+    responses((status = OK, description = "Deleted registration receipt", body = TeamWorkerRegistrationReceipt), WebError)
+)]
+pub async fn delete_team_worker_registration(
+    TeamScope {
+        team,
+        user,
+        db,
+        params,
+        team_key_authorisation,
+        ..
+    }: TeamScope<AdminWithApiKey<ManageWorkers>>,
+    Query(scope): Query<TeamWorkerRegistrationScope>,
+    audit: Audit,
+    Extension(scheduler): Extension<Arc<Scheduler>>,
+) -> WebResult<Json<BaseResponse<TeamWorkerRegistrationReceipt>>> {
+    let authorisation = team_key_authorisation.ok_or(RegistrationRefusal::TeamKeyRequired)?;
+    require_scope(scope, user.id, team.id, authorisation.key)?;
+    let request = params.param("request_id")?;
+    let TeamApiKeyAuthorisation {
+        key,
+        fact,
+        client_ip,
+    } = authorisation;
+    let (user, team) = (user.id, team.id);
+    let (snapshot, removed) =
+        gradient_db::users::insert_credential_after_locking_user_row_and_rechecking_authorisation(
+            db.web_db.inner(),
+            user,
+            fact,
+            |tx| {
+                Box::pin(async move {
+                    let credential = recheck_team_api_key_admin_authority(
+                        tx,
+                        user,
+                        key,
+                        team,
+                        Permission::ManageWorkers,
+                        client_ip,
+                    )
+                    .await?;
+                    let snapshot = worker_registration_receipts::with_locked_worker_by_request(
+                        tx, team, key, request,
+                    )
+                    .await;
+                    if !credential.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    let (receipt, worker) = snapshot
+                        .map_err(|error| {
+                            if gradient_db::lock_unavailable(&error) {
+                                WebError::from(RegistrationRefusal::RegistrationBusy)
+                            } else {
+                                WebError::from(error)
+                            }
+                        })?
+                        .ok_or(RegistrationRefusal::RequestNotFound)?;
+                    check_receipt(&receipt, user, None)?;
+                    let mut snapshot = RegistrationSnapshot { receipt, worker };
+                    let removed = match registration_status(&snapshot) {
+                        TeamWorkerRegistrationStatus::Current => {
+                            let worker = snapshot.worker.take().ok_or_else(|| {
+                                anyhow::anyhow!("current registration has no locked worker")
+                            })?;
+                            gradient_db::teams::workers::unregister(tx, worker).await?;
+                            snapshot.receipt.worker = None;
+                            true
+                        }
+                        TeamWorkerRegistrationStatus::Deleted => false,
+                        TeamWorkerRegistrationStatus::Replaced => {
+                            return Err(RegistrationRefusal::RegistrationReplaced.into());
+                        }
+                    };
+                    if !credential.is_usable_at(gradient_types::now()) {
+                        return Err(WebError::invalid_credentials());
+                    }
+                    Ok((snapshot, removed))
+                })
+            },
+        )
+        .await
+        .map_err(|error| credential_insert_error_to_http_error(error, |error| error))?;
+    // Repeats also repair a commit that completed before the notification was sent.
+    scheduler.request_reauth(&snapshot.receipt.worker_id).await;
+    if removed {
+        audit.write(
+            Action::TeamWorkerDelete, EventOwner::team(team),
+            serde_json::json!({ "team_id": team.to_string(), "worker_id": snapshot.receipt.worker_id, "request_id": request.to_string() }),
+        ).await;
+    }
+    Ok(ok_json(public_receipt(snapshot)))
 }
 
 enum RegistrationOutcome {

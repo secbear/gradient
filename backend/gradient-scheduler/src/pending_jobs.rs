@@ -4,40 +4,93 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, hash_map::Entry};
+use std::ops::Bound::{Excluded, Unbounded};
 
-use gradient_wire::types::JobKind;
+use gradient_types::ids::ProjectId;
+use gradient_wire::types::{BuildSpecKind, JobKind};
 
 use crate::jobs::PendingJob;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct PendingJobSortKey(bool, chrono::NaiveDateTime, String);
+pub(crate) struct PendingJobSortKey(bool, chrono::NaiveDateTime, String);
 
 impl PendingJobSortKey {
-    fn new(job_id: &str, job: &PendingJob) -> Self {
-        let (not_prioritized, ready_at) = sort_position(job);
-        Self(not_prioritized, ready_at, job_id.to_owned())
+    pub(crate) fn job_id(&self) -> &str {
+        &self.2
     }
 }
 
-fn sort_position(job: &PendingJob) -> (bool, chrono::NaiveDateTime) {
-    (!job.prioritized(), job.ready_at())
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IndexPosition {
+    kind: usize,
+    build_project: Option<ProjectId>,
+    not_prioritized: bool,
+    ready_at: chrono::NaiveDateTime,
 }
 
-fn replace_pending_job_sort_key_if_sort_position_changed(
-    dispatch_order_sort_key_sets_by_job_kind: &mut [BTreeSet<PendingJobSortKey>; 3],
-    job_id: &str,
-    job: &PendingJob,
-    before: (bool, chrono::NaiveDateTime),
-) {
-    let after = sort_position(job);
-    if before == after {
-        return;
+impl IndexPosition {
+    fn of(job: &PendingJob) -> Self {
+        let build_project = match job {
+            PendingJob::Build(build) if build.job.build.kind == BuildSpecKind::Build => {
+                Some(build.project_id)
+            }
+            _ => None,
+        };
+        Self {
+            kind: job_kind_to_array_index(&job.job_kind()),
+            build_project,
+            not_prioritized: !job.prioritized(),
+            ready_at: job.ready_at(),
+        }
     }
-    let set =
-        &mut dispatch_order_sort_key_sets_by_job_kind[job_kind_to_array_index(&job.job_kind())];
-    set.remove(&PendingJobSortKey(before.0, before.1, job_id.to_owned()));
-    set.insert(PendingJobSortKey(after.0, after.1, job_id.to_owned()));
+
+    fn key(self, job_id: &str) -> PendingJobSortKey {
+        PendingJobSortKey(self.not_prioritized, self.ready_at, job_id.to_owned())
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingJobIndexes {
+    by_kind: [BTreeSet<PendingJobSortKey>; 3],
+    builds_by_project: HashMap<ProjectId, BTreeSet<PendingJobSortKey>>,
+}
+
+impl PendingJobIndexes {
+    fn insert(&mut self, job_id: &str, position: IndexPosition) {
+        let key = position.key(job_id);
+        if let Some(project) = position.build_project {
+            self.builds_by_project
+                .entry(project)
+                .or_default()
+                .insert(key.clone());
+        }
+        self.by_kind[position.kind].insert(key);
+    }
+
+    fn remove(&mut self, job_id: &str, position: IndexPosition) {
+        let key = position.key(job_id);
+        self.by_kind[position.kind].remove(&key);
+        if let Some(project) = position.build_project
+            && let Entry::Occupied(mut entry) = self.builds_by_project.entry(project)
+        {
+            entry.get_mut().remove(&key);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    fn update(&mut self, job_id: &str, job: &mut PendingJob, update: impl FnOnce(&mut PendingJob)) {
+        let before = IndexPosition::of(job);
+        update(job);
+        let after = IndexPosition::of(job);
+        if before != after {
+            self.remove(job_id, before);
+            self.insert(job_id, after);
+        }
+    }
 }
 
 fn job_kind_to_array_index(kind: &JobKind) -> usize {
@@ -51,28 +104,20 @@ fn job_kind_to_array_index(kind: &JobKind) -> usize {
 #[derive(Debug, Default)]
 pub struct PendingJobs {
     jobs_by_id: HashMap<String, PendingJob>,
-    dispatch_order_sort_key_sets_by_job_kind: [BTreeSet<PendingJobSortKey>; 3],
+    indexes: PendingJobIndexes,
 }
 
 impl PendingJobs {
     pub fn insert(&mut self, job_id: String, job: PendingJob) {
         self.remove(&job_id);
-        let kind = job_kind_to_array_index(&job.job_kind());
-        self.dispatch_order_sort_key_sets_by_job_kind[kind]
-            .insert(PendingJobSortKey::new(&job_id, &job));
+        self.indexes.insert(&job_id, IndexPosition::of(&job));
         self.jobs_by_id.insert(job_id, job);
     }
 
     pub fn remove(&mut self, job_id: &str) -> Option<PendingJob> {
         let job = self.jobs_by_id.remove(job_id)?;
-        self.remove_job_sort_key_from_kind_ordered_set(job_id, &job);
+        self.indexes.remove(job_id, IndexPosition::of(&job));
         Some(job)
-    }
-
-    fn remove_job_sort_key_from_kind_ordered_set(&mut self, job_id: &str, job: &PendingJob) {
-        let kind = job_kind_to_array_index(&job.job_kind());
-        self.dispatch_order_sort_key_sets_by_job_kind[kind]
-            .remove(&PendingJobSortKey::new(job_id, job));
     }
 
     pub fn get(&self, job_id: &str) -> Option<&PendingJob> {
@@ -108,28 +153,42 @@ impl PendingJobs {
         &self,
         kind: &JobKind,
     ) -> impl Iterator<Item = (&String, &PendingJob)> {
-        self.dispatch_order_sort_key_sets_by_job_kind[job_kind_to_array_index(kind)]
+        self.indexes.by_kind[job_kind_to_array_index(kind)]
             .iter()
             .filter_map(|PendingJobSortKey(_, _, job_id)| self.jobs_by_id.get_key_value(job_id))
+    }
+
+    pub(crate) fn project_build_keys_after<'a>(
+        &'a self,
+        projects: impl Iterator<Item = &'a ProjectId>,
+        after: Option<&'a PendingJobSortKey>,
+    ) -> impl Iterator<Item = &'a PendingJobSortKey> {
+        let mut ranges: Vec<_> = projects
+            .filter_map(|project| self.indexes.builds_by_project.get(project))
+            .map(|keys| keys.range((after.map_or(Unbounded, Excluded), Unbounded)))
+            .collect();
+        let mut heads = BinaryHeap::from(
+            ranges
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(index, range)| range.next().map(|key| Reverse((key, index))))
+                .collect::<Vec<_>>(),
+        );
+        std::iter::from_fn(move || {
+            let Reverse((key, index)) = heads.pop()?;
+            if let Some(next) = ranges[index].next() {
+                heads.push(Reverse((next, index)));
+            }
+            Some(key)
+        })
     }
 
     pub fn update_all_pending_jobs_and_resort_jobs_with_changed_sort_key(
         &mut self,
         mut update: impl FnMut(&mut PendingJob),
     ) {
-        let Self {
-            jobs_by_id,
-            dispatch_order_sort_key_sets_by_job_kind,
-        } = self;
-        for (job_id, job) in jobs_by_id.iter_mut() {
-            let before = sort_position(job);
-            update(job);
-            replace_pending_job_sort_key_if_sort_position_changed(
-                dispatch_order_sort_key_sets_by_job_kind,
-                job_id,
-                job,
-                before,
-            );
+        for (job_id, job) in &mut self.jobs_by_id {
+            self.indexes.update(job_id, job, &mut update);
         }
     }
 
@@ -141,13 +200,6 @@ impl PendingJobs {
         let Some(job) = self.jobs_by_id.get_mut(job_id) else {
             return;
         };
-        let before = sort_position(job);
-        update(job);
-        replace_pending_job_sort_key_if_sort_position_changed(
-            &mut self.dispatch_order_sort_key_sets_by_job_kind,
-            job_id,
-            job,
-            before,
-        );
+        self.indexes.update(job_id, job, update);
     }
 }

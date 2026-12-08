@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use gradient_entity::ids::{DispatchedJobId, EvaluationId};
@@ -12,6 +12,8 @@ use gradient_fixtures::shape::{Shape, shape};
 use gradient_pool::score::{BuildEstimate, InstanceContext, StorageTransferCost};
 use gradient_wire::types::{BuildStage, JobKind};
 use sea_orm::ConnectionTrait;
+
+use crate::build_capacity::ColdStorageAdmission;
 
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, N, N_OUT, P, P_OUT, SchedulerCase, X,
@@ -22,8 +24,12 @@ const W1: &str = "w1";
 const MB: u64 = 1_000_000;
 
 fn four_builds() -> Shape {
+    four_builds_for(EvaluationId::now_v7())
+}
+
+fn four_builds_for(evaluation: EvaluationId) -> Shape {
     shape()
-        .one(EvaluationId::now_v7(), A, A_OUT)
+        .one(evaluation, A, A_OUT)
         .startable(B, B_OUT)
         .startable(C, C_OUT)
         .startable(X, X_OUT)
@@ -91,7 +97,8 @@ async fn woken(case: &SchedulerCase) -> BTreeSet<String> {
 
 #[tokio::test]
 async fn large_outputs_start_only_as_many_as_fit_into_the_storage_window() {
-    let case = start(four_builds(), storage_of_one_mb_per_sec()).await;
+    let evaluation = EvaluationId::now_v7();
+    let case = start(four_builds_for(evaluation), storage_of_one_mb_per_sec()).await;
     let keys = admit_with_outputs(
         &case,
         &[(A, 50 * MB), (B, 50 * MB), (C, 50 * MB), (X, 50 * MB)],
@@ -105,6 +112,25 @@ async fn large_outputs_start_only_as_many_as_fit_into_the_storage_window() {
         "50 s of upload each fit twice into 120 s: {first:?}"
     );
     case.check("two started").await;
+
+    let project = case.db.project_of(evaluation).await;
+    let snapshot = case
+        .scheduler
+        .build_capacity_snapshot(HashSet::from([project]))
+        .await
+        .expect("the live snapshot is available");
+    let [worker] = snapshot.workers.as_slice() else {
+        panic!("expected one worker in scope: {snapshot:?}");
+    };
+    assert_eq!(worker.free_slots, 2);
+    assert!(snapshot.queue.next.is_none());
+    assert_eq!(snapshot.queue.builds.len(), 2);
+    for build in &snapshot.queue.builds {
+        assert_eq!(
+            snapshot.cold_storage_admission(build, worker.metrics),
+            ColdStorageAdmission::BacklogVeto
+        );
+    }
 
     let (done, assignment) = first.first_key_value().expect("a started build");
     case.enter_stage(W1, done, BuildStage::Upload).await;

@@ -7,6 +7,7 @@
 pub mod actor;
 mod assessment_memo;
 pub mod build;
+pub mod build_capacity;
 pub mod build_history;
 pub mod buildability;
 pub mod cluster;
@@ -85,6 +86,7 @@ pub struct Scheduler {
     pub(crate) upstream_query: Arc<Semaphore>,
     pub(crate) job_policy: Arc<dyn gradient_pool::WorkerJobPolicy>,
     core: Arc<tokio::sync::watch::Sender<Option<ActorRef<SchedulerMsg>>>>,
+    capacity_capture: Arc<Semaphore>,
     pub cluster: ClusterAttempts,
     pub(crate) scoring: Scoring,
     pub(crate) build_kick: BuildKick,
@@ -123,6 +125,7 @@ impl Scheduler {
             upstream_query: Arc::clone(&state.memory.upstream_query),
             job_policy: Arc::clone(&state.extensions.worker_job_policy),
             core: Arc::new(tokio::sync::watch::channel(None).0),
+            capacity_capture: Arc::new(Semaphore::new(1)),
             cluster: ClusterAttempts::default(),
             scoring: Scoring::new(policy, state.config.server.retention_days),
             build_kick: BuildKick::default(),

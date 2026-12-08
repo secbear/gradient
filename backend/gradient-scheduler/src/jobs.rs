@@ -85,14 +85,25 @@ pub fn score_worker_job_by_missing_inputs(
     local_store: Option<&WorkerStorePathBloomFilter>,
     job: &PendingJob,
 ) -> WorkerJobScore {
+    score_missing_store_paths(
+        local_store,
+        job.direct_inputs(),
+        job.output_path_bloom_filter_probe_words_after_store_path_mapping(),
+    )
+}
+
+pub(crate) fn score_missing_store_paths(
+    local_store: Option<&WorkerStorePathBloomFilter>,
+    inputs: &[PendingJobInputStorePath],
+    outputs: &[Option<[u64; 2]>],
+) -> WorkerJobScore {
     let holds = |words: Option<[u64; 2]>| {
         local_store
             .zip(words)
             .is_some_and(|(filter, words)| filter.probably_contains_probe_words(words))
     };
-    let outputs = job.output_path_bloom_filter_probe_words_after_store_path_mapping();
     let outputs_present = !outputs.is_empty() && outputs.iter().all(|words| holds(*words));
-    job.direct_inputs()
+    inputs
         .iter()
         .filter(|input| !holds(input.store_path_bloom_filter_probe_words))
         .fold(
@@ -1063,6 +1074,22 @@ impl JobTracker {
         self.pending.insert(job_id, job);
     }
 
+    pub(crate) fn first_build_queue_page(
+        &self,
+        core: ractor::ActorId,
+        projects: &Arc<HashSet<ProjectId>>,
+    ) -> crate::build_capacity::BuildQueuePage {
+        crate::build_capacity::BuildQueuePage::first(&self.pending, core, projects)
+    }
+
+    pub(crate) fn next_build_queue_page(
+        &self,
+        core: ractor::ActorId,
+        cursor: &crate::build_capacity::BuildQueueCursor,
+    ) -> anyhow::Result<crate::build_capacity::BuildQueuePage> {
+        cursor.capture_next(&self.pending, core)
+    }
+
     fn push_decision(&mut self, decision: RecordedDecision) {
         if self.decisions.len() >= DECISION_RING_CAP {
             self.decisions.pop_front();
@@ -1285,14 +1312,20 @@ impl JobTracker {
         worker_id: &str,
         mut worker_ctx: WorkerContext<'a>,
     ) -> WorkerContext<'a> {
-        if let (Some(metrics), Some(waiting)) = (
+        if let (Some(metrics), Some(waiting_ram_mb)) = (
             worker_ctx.metrics.as_mut(),
-            self.waiting_builds.get(worker_id),
+            self.waiting_build_ram_mb(worker_id),
         ) {
-            metrics.ram_reserved_for_waiting_build_mb = waiting.ram_mb;
+            metrics.ram_reserved_for_waiting_build_mb = waiting_ram_mb;
         }
 
         worker_ctx
+    }
+
+    pub(crate) fn waiting_build_ram_mb(&self, worker: &str) -> Option<u64> {
+        self.waiting_builds
+            .get(worker)
+            .map(|waiting| waiting.ram_mb)
     }
 
     fn choose_waiting_build(

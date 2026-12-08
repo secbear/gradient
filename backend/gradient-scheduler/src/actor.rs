@@ -16,9 +16,14 @@ use gradient_types::ids::{
 };
 use gradient_wire::types::{BuildMetrics, BuildStage, GradientCapabilities, JobKind};
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
-use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
+use ractor::{Actor, ActorId, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tracing::{debug, info, warn};
 
+use crate::build_capacity::{
+    AdmittedBuildCapacityRequest, BuildCapacitySnapshot, BuildQueueCursor, BuildQueuePage,
+    LiveBuildWorker, MAX_ASSIGNED_JOBS, MAX_WORKERS,
+};
+use crate::cluster::SlotKind;
 use crate::jobs::{
     AssignDecision, Assignment, AwaitingReclaim, BoardActiveJob, CandidateDetail, HeldReclaim,
     JobTracker, OtherIdleWorker, PendingBuildJob, PendingJob, PendingJobInfo, Reattached,
@@ -414,6 +419,15 @@ pub enum SchedulerMsg {
     PendingSnapshot {
         reply: RpcReplyPort<Vec<PendingJobInfo>>,
     },
+    BuildCapacitySnapshot {
+        request: AdmittedBuildCapacityRequest<Arc<HashSet<ProjectId>>>,
+        instance: Arc<InstanceContext>,
+        reply: RpcReplyPort<anyhow::Result<BuildCapacitySnapshot>>,
+    },
+    NextBuildQueuePage {
+        request: AdmittedBuildCapacityRequest<BuildQueueCursor>,
+        reply: RpcReplyPort<anyhow::Result<BuildQueuePage>>,
+    },
     BoardActiveJobs {
         reply: RpcReplyPort<Vec<BoardActiveJob>>,
     },
@@ -702,6 +716,65 @@ impl SchedulerCore {
         if self.tracker.return_unreclaimed(unreclaimed) {
             self.request_idle_worker_signal();
         }
+    }
+
+    fn build_capacity_snapshot(
+        &self,
+        core_id: ActorId,
+        projects: &Arc<HashSet<ProjectId>>,
+        instance: &InstanceContext,
+    ) -> anyhow::Result<BuildCapacitySnapshot> {
+        let queue = self.tracker.first_build_queue_page(core_id, projects);
+        let mut workers = Vec::new();
+        if projects.is_empty() {
+            return Ok(BuildCapacitySnapshot {
+                queue,
+                workers,
+                instance: instance.clone(),
+            });
+        }
+        anyhow::ensure!(
+            self.pool.worker_count() <= MAX_WORKERS,
+            "too many workers to assess"
+        );
+        anyhow::ensure!(
+            self.pool.assigned_job_count() <= MAX_ASSIGNED_JOBS,
+            "too many assigned jobs to assess"
+        );
+        for (id, worker) in self.pool.build_workers() {
+            let authorized: Vec<_> = projects
+                .iter()
+                .filter(|project| worker.project_access.contains(project))
+                .copied()
+                .collect();
+            if authorized.is_empty() {
+                continue;
+            }
+            let held = self
+                .reservation
+                .as_ref()
+                .is_some_and(|r| r.holds(id, SlotKind::Build));
+            let slots = if held {
+                0
+            } else {
+                worker.available_build_slots()
+            };
+            let mut metrics = self
+                .pool
+                .metrics_for(id)
+                .expect("iterated worker is registered");
+            metrics.ram_reserved_for_waiting_build_mb =
+                self.tracker.waiting_build_ram_mb(id).unwrap_or(0);
+            workers.push(LiveBuildWorker::capture(
+                id, worker, authorized, slots, metrics,
+            )?);
+        }
+        let instance = self.with_live_transfers(instance);
+        Ok(BuildCapacitySnapshot {
+            queue,
+            workers,
+            instance,
+        })
     }
 
     fn with_live_transfers(&self, instance: &InstanceContext) -> InstanceContext {
@@ -1218,7 +1291,7 @@ impl Actor for CoreActor {
 
     async fn handle(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         msg: Self::Msg,
         core: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
@@ -1789,6 +1862,26 @@ impl Actor for CoreActor {
             SchedulerMsg::PendingSnapshot { reply } => {
                 let _ = reply.send(core.tracker.pending_snapshot());
             }
+            SchedulerMsg::BuildCapacitySnapshot {
+                request,
+                instance,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let result = request.capture(|projects| {
+                        core.build_capacity_snapshot(myself.get_id(), projects, &instance)
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+            SchedulerMsg::NextBuildQueuePage { request, reply } => {
+                if !reply.is_closed() {
+                    let result = request.capture(|cursor| {
+                        core.tracker.next_build_queue_page(myself.get_id(), cursor)
+                    });
+                    let _ = reply.send(result);
+                }
+            }
             SchedulerMsg::BoardActiveJobs { reply } => {
                 let _ = reply.send(core.tracker.board_active_jobs());
             }
@@ -1928,6 +2021,90 @@ mod tests {
 
     fn assign_all(core: &mut SchedulerCore, instance: &InstanceContext) -> Vec<String> {
         std::iter::from_fn(|| assigned_build_with(core, "w1", instance)).collect()
+    }
+
+    #[test]
+    fn build_capacity_snapshot_reports_scoped_backlog_behind_a_busy_worker() {
+        let mut core = core_with_a_128_gb_worker();
+        let project = ProjectId::now_v7();
+        assert!(core.pool.replace_worker_authorization(
+            "w1",
+            ProjectAccess::OnlyListedProjects(HashSet::from([project])),
+            GradientCapabilities {
+                build: true,
+                network: true,
+                ..Default::default()
+            },
+        ));
+        core.pool.update_capabilities(
+            "w1",
+            gradient_pool::WorkerProfile {
+                architectures: vec!["x86_64-linux".into()],
+                system_features: vec!["big-parallel".into()],
+                max_concurrent_builds: 1,
+                ram_total_mb: 128_000,
+                ..Default::default()
+            },
+        );
+        let active = pending_build(&mut core, 1_000, |build| build.project_id = project);
+        assert_eq!(assigned_build(&mut core, "w1"), Some(active));
+        let queued = pending_build(&mut core, 16_000, |build| {
+            build.project_id = project;
+            build.is_fixed_output = true;
+            build.job.build.is_fixed_output = true;
+            build.estimate.max_cores = Some(8);
+            build.job.requirement.required_features = vec!["big-parallel".into()];
+        });
+        pending_build(&mut core, 1_000, |_| {});
+        for kind in [
+            gradient_wire::types::BuildSpecKind::Substitute,
+            gradient_wire::types::BuildSpecKind::Download,
+        ] {
+            pending_build(&mut core, 1_000, |build| {
+                build.project_id = project;
+                build.job.build.kind = kind;
+            });
+        }
+        assert_eq!(core.pool.available_build_slots("w1"), 0);
+        for (id, projects) in [
+            ("other-project", HashSet::from([ProjectId::now_v7()])),
+            ("draining", HashSet::from([project])),
+        ] {
+            core.pool.register(
+                id.into(),
+                GradientCapabilities {
+                    build: true,
+                    ..Default::default()
+                },
+                ProjectAccess::OnlyListedProjects(projects),
+                port().0,
+            );
+        }
+        core.pool.mark_draining("draining");
+
+        let snapshot = core
+            .build_capacity_snapshot(
+                ActorId::Local(0),
+                &Arc::new(HashSet::from([project])),
+                &InstanceContext::default(),
+            )
+            .unwrap();
+        let [worker] = snapshot.workers.as_slice() else {
+            panic!("expected one authorized non-draining worker: {snapshot:?}");
+        };
+        assert_eq!(worker.id, "w1");
+        assert_eq!(worker.projects, [project]);
+        assert_eq!(worker.free_slots, 0);
+        assert_eq!(worker.metrics.ram_reserved_mb, 1_000);
+        let [build] = snapshot.queue.builds.as_slice() else {
+            panic!("expected only the pending build in scope: {snapshot:?}");
+        };
+        assert!(snapshot.queue.next.is_none());
+        assert_eq!(crate::jobs::build_job_key(build.id), queued);
+        assert!(build.is_fixed_output);
+        assert_eq!(build.requirement.required_features, ["big-parallel"]);
+        assert_eq!(build.estimate.max_cores, Some(8));
+        assert_eq!(build.estimate.ram_mb(8), Some(16_000));
     }
 
     #[test]

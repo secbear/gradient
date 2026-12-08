@@ -14,7 +14,7 @@ use gradient_wire::types::{
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
-use crate::job_policy::{AllowedJobs, EveryJobAllowed, WorkerJobPolicy};
+use crate::job_policy::{AllowedJobs, EveryJobAllowed, WorkerJob, WorkerJobPolicy};
 use crate::project_access::ProjectAccess;
 use crate::session_port::{SessionPort, SessionSignal};
 use crate::worker_state::{Active, AssignedJob, Draining, TypedWorker, WorkerShared};
@@ -409,6 +409,17 @@ impl WorkerPool {
         }
     }
 
+    pub fn build_workers(&self) -> impl Iterator<Item = (&str, &TypedWorker<Active>)> {
+        self.workers.iter().filter_map(|(id, slot)| match slot {
+            WorkerSlot::Active(worker)
+                if worker.capabilities.build && self.job_policy.allows(id, WorkerJob::Build) =>
+            {
+                Some((id.as_str(), worker))
+            }
+            _ => None,
+        })
+    }
+
     pub fn has_idle_eval_only_worker(&self) -> bool {
         self.workers.values().any(|slot| match slot {
             WorkerSlot::Active(w) => {
@@ -521,6 +532,13 @@ impl WorkerPool {
 
     pub fn worker_count(&self) -> usize {
         self.workers.len()
+    }
+
+    pub fn assigned_job_count(&self) -> usize {
+        self.workers
+            .values()
+            .map(|slot| slot.shared().assigned_jobs.len())
+            .sum()
     }
 
     pub fn worker_counts(&self) -> (u32, u32) {

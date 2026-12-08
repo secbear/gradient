@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::EvaluationId;
+use gradient_entity::ids::{DerivationBuildId, EvaluationId, ProjectId};
 use gradient_fixtures::shape::{Shape, shape};
+use gradient_pool::score::{InstanceContext, StorageTransferCost};
 use gradient_pool::session_port::SessionSignal;
-use gradient_wire::types::{BuildOutput, DiscoveredDerivation, Job, JobKind};
+use gradient_wire::types::{BuildOutput, BuildStage, DiscoveredDerivation, Job, JobKind};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::Interest;
@@ -25,7 +26,10 @@ use super::{
     ARM, CaseShapes, SchedulerCase, attr_of, drv, eval_key, lock, output_nar, w_all,
     w_network_eval, with_attr,
 };
-use crate::jobs::Assignment;
+use crate::actor::{AssignOutcome, JobRequestOrigin, SchedulerMsg};
+use crate::build_capacity::{BuildQueuePage, MAX_BUILDS_PER_PAGE};
+use crate::jobs::{Assignment, PendingJob, build_job_key};
+use crate::pending_job_input_store_paths::PendingJobInputStorePath;
 
 const BUILD_WORKER: &str = "w1";
 const EVAL_WORKER: &str = "e1";
@@ -105,7 +109,10 @@ struct Samples(Mutex<Vec<Duration>>);
 
 impl Samples {
     async fn time<T>(&self, work: impl Future<Output = T>) -> T {
-        let started = Instant::now();
+        self.time_from(Instant::now(), work).await
+    }
+
+    async fn time_from<T>(&self, started: Instant, work: impl Future<Output = T>) -> T {
         let out = work.await;
         lock(&self.0).push(started.elapsed());
         out
@@ -478,6 +485,377 @@ async fn ready_case(builds: usize) -> SchedulerCase {
         ms(admitted.elapsed())
     );
     case
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement, run explicitly"]
+async fn dispatch_latency_with_capacity_capture() {
+    measure_capacity_capture_latency(
+        "dense",
+        CapacityCaptureLoad {
+            queued: 18_000,
+            project_stride: 1,
+            transfer_workers: 32,
+            transfers_per_stage: 1,
+            transient_workers: 0,
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement, run explicitly"]
+async fn dispatch_latency_with_sparse_capacity_capture_clean() {
+    measure_capacity_capture_latency("sparse", SPARSE_CAPACITY_CAPTURE_LOAD).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement, run explicitly"]
+async fn dispatch_latency_with_sparse_capacity_capture_after_churn() {
+    measure_capacity_capture_latency(
+        "sparse after churn",
+        CapacityCaptureLoad {
+            transient_workers: 4_096,
+            ..SPARSE_CAPACITY_CAPTURE_LOAD
+        },
+    )
+    .await;
+}
+
+const SPARSE_CAPACITY_CAPTURE_LOAD: CapacityCaptureLoad = CapacityCaptureLoad {
+    queued: 65_536,
+    project_stride: 1_024,
+    transfer_workers: 896,
+    transfers_per_stage: 2,
+    transient_workers: 0,
+};
+const CAPACITY_POLL_MAX_PAGES: usize = 8;
+
+struct CapacityCaptureLoad {
+    queued: u32,
+    project_stride: u32,
+    transfer_workers: u32,
+    transfers_per_stage: u32,
+    transient_workers: u32,
+}
+
+async fn measure_capacity_capture_latency(label: &str, load: CapacityCaptureLoad) {
+    const ROUNDS: u32 = 120;
+    let sparse = load.project_stride > 1;
+    let scoped_builds = (load.queued / load.project_stride) as usize;
+    let continuations = scoped_builds > MAX_BUILDS_PER_PAGE;
+    let legs = if continuations { 3 } else { 2 };
+    let evaluation = EvaluationId::now_v7();
+    let other_evaluation = EvaluationId::now_v7();
+    let case =
+        SchedulerCase::start(shape().evaluation(evaluation).evaluation(other_evaluation)).await;
+    case.connect(BUILD_WORKER, w_all().slots(3 * ROUNDS)).await;
+    let project = case.db.project_of(evaluation).await;
+    let other_project = case.db.project_of(other_evaluation).await;
+    assert_ne!(project, other_project);
+    let projects = HashSet::from([project]);
+    let scheduler = &case.scheduler;
+    let transfer_cost = StorageTransferCost {
+        shared_storage_mbps: Some(32_000.0),
+        ..Default::default()
+    };
+    scheduler.scoring.instance.store(Arc::new(InstanceContext {
+        storage_backlog_limit_secs: 120,
+        upload_cost: transfer_cost,
+        download_cost: transfer_cost,
+        ..Default::default()
+    }));
+    let enqueue = |job: crate::jobs::PendingBuildJob| async move {
+        scheduler
+            .call(|reply| SchedulerMsg::Enqueue {
+                job_id: build_job_key(job.derivation_build),
+                job: PendingJob::Build(job),
+                reply,
+            })
+            .await
+            .expect("the benchmark build reaches the actor");
+    };
+    let dispatch = |worker: String| {
+        scheduler.call(|reply| SchedulerMsg::Assign {
+            worker,
+            kind: JobKind::Build,
+            origin: JobRequestOrigin::WorkerRequestedJob,
+            instance: scheduler.scoring.instance.load_full(),
+            reply,
+        })
+    };
+    let max_live_workers = load.transfer_workers as usize + 1;
+    for i in 0..load.transfer_workers {
+        case.connect(
+            &format!("transfer-{i}"),
+            w_all().slots(2 * load.transfers_per_stage),
+        )
+        .await;
+    }
+    for i in 0..load.transient_workers {
+        case.connect(&format!("transient-{i}"), w_all().without_profile())
+            .await;
+    }
+    let peak_workers = scheduler.counts().await.unwrap().workers;
+    assert_eq!(
+        peak_workers,
+        max_live_workers + load.transient_workers as usize
+    );
+    for i in 0..load.transient_workers {
+        case.disconnect(&format!("transient-{i}")).await;
+    }
+    assert_eq!(scheduler.counts().await.unwrap().workers, max_live_workers);
+
+    for i in 0..load.transfer_workers {
+        let worker = format!("transfer-{i}");
+        for stage in [BuildStage::Upload, BuildStage::Prefetch] {
+            for _ in 0..load.transfers_per_stage {
+                let mut job =
+                    crate::test_jobs::build_job(evaluation, project, DerivationBuildId::now_v7());
+                job.estimate.output_nar_bytes = Some(50_000_000);
+                job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes =
+                    Arc::from([PendingJobInputStorePath {
+                        store_path_bloom_filter_probe_words: None,
+                        nar_size: 50_000_000,
+                    }]);
+                enqueue(job).await;
+                let AssignOutcome::Assigned(job) = dispatch(worker.clone()).await.unwrap() else {
+                    panic!("expected an assignment for {worker}");
+                };
+                scheduler
+                    .cast(SchedulerMsg::EnterStage {
+                        worker: worker.clone(),
+                        job_id: job.job_id().to_owned(),
+                        stage,
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    let mut expected_prefix = Vec::new();
+    let ready = gradient_types::now() - chrono::Duration::seconds(1);
+    for i in 0..load.queued {
+        let in_scope = (i + 1) % load.project_stride == 0;
+        let (evaluation, project) = if in_scope {
+            (evaluation, project)
+        } else {
+            (other_evaluation, other_project)
+        };
+        let id = DerivationBuildId::now_v7();
+        let mut job = crate::test_jobs::build_job(evaluation, project, id);
+        job.ready_at = ready + chrono::Duration::microseconds(i64::from(i));
+        enqueue(job).await;
+        if in_scope && expected_prefix.len() < CAPACITY_POLL_MAX_PAGES * MAX_BUILDS_PER_PAGE {
+            expected_prefix.push(id);
+        }
+    }
+    let initial_counts = scheduler.counts().await.unwrap();
+    assert_eq!(initial_counts.pending, load.queued as usize);
+    let initial = scheduler
+        .build_capacity_snapshot(projects.clone())
+        .await
+        .expect("the benchmark queue is available");
+    let transfers_per_stage = load.transfer_workers * load.transfers_per_stage;
+    assert_eq!(initial_counts.active, (2 * transfers_per_stage) as usize);
+    assert_eq!(initial.workers.len(), max_live_workers);
+    assert_eq!(initial.instance.uploads_in_flight, transfers_per_stage);
+    assert_eq!(initial.instance.downloads_in_flight, transfers_per_stage);
+    assert!(initial.instance.storage_backlog.upload_secs > 0.0);
+    assert!(initial.instance.storage_backlog.download_secs > 0.0);
+    assert!(!initial.queue.builds.is_empty());
+    assert_eq!(initial.queue.next.is_some(), continuations);
+    let mut cursor = initial.queue.next;
+    measure_capacity_poll(label, scheduler, &projects, scoped_builds, &expected_prefix).await;
+    let baseline = Samples::default();
+    let with_initial = Samples::default();
+    let with_next = Samples::default();
+    let initial_turn = Samples::default();
+    let next_turn = Samples::default();
+    let mut assigned_keys = HashSet::new();
+
+    for i in 0..ROUNDS {
+        for leg in 0..legs {
+            let dispatch = dispatch(BUILD_WORKER.into());
+            let submitted = Instant::now();
+            let assigned = match (i + leg) % legs {
+                0 => baseline.time_from(submitted, dispatch).await,
+                1 => {
+                    let capture = scheduler.build_capacity_snapshot(projects.clone());
+                    let (snapshot, assigned) = tokio::join!(
+                        biased;
+                        initial_turn.time(capture),
+                        with_initial.time_from(submitted, dispatch)
+                    );
+                    let snapshot = snapshot.unwrap();
+                    assert!(!snapshot.queue.builds.is_empty());
+                    assert_eq!(snapshot.queue.next.is_some(), continuations);
+                    assigned
+                }
+                _ => {
+                    let page = scheduler.next_build_queue_page(&projects, cursor.take().unwrap());
+                    let (page, assigned) = tokio::join!(
+                        biased;
+                        next_turn.time(page),
+                        with_next.time_from(submitted, dispatch)
+                    );
+                    let page = page.unwrap();
+                    assert!(!page.builds.is_empty());
+                    assert!(page.builds.iter().all(|build| build.project == project));
+                    assert_eq!(page.omitted_builds, 0);
+                    cursor = page.next;
+                    assigned
+                }
+            };
+            let AssignOutcome::Assigned(assignment) = assigned.unwrap() else {
+                panic!("expected a benchmark build assignment");
+            };
+            assert!(assigned_keys.insert(assignment.job_id().to_owned()));
+        }
+    }
+
+    let final_counts = scheduler.counts().await.unwrap();
+    let assignments = (legs * ROUNDS) as usize;
+    assert_eq!(final_counts.pending + assignments, initial_counts.pending);
+    assert_eq!(final_counts.active, initial_counts.active + assignments);
+    println!(
+        "{label}: {} queued ({} initially in scope) -> {} queued, {max_live_workers} live workers (peak {peak_workers}), {} active transfers, {assignments} newly active builds",
+        load.queued,
+        scoped_builds,
+        final_counts.pending,
+        2 * transfers_per_stage,
+    );
+    println!("Assignment RPC alone: {}", describe(&baseline.take()));
+    println!(
+        "Assignment RPC with initial capture submitted first: {}",
+        describe(&with_initial.take())
+    );
+    println!(
+        "Initial capacity capture: {}",
+        describe(&initial_turn.take())
+    );
+    if continuations {
+        println!(
+            "Assignment RPC with continuation submitted first: {}",
+            describe(&with_next.take())
+        );
+        println!("Queue continuation: {}", describe(&next_turn.take()));
+    }
+    if sparse && load.transient_workers == 0 {
+        let mut expected = expected_prefix;
+        expected.retain(|id| !assigned_keys.contains(&build_job_key(*id)));
+        for i in 0..=MAX_BUILDS_PER_PAGE {
+            let id = DerivationBuildId::now_v7();
+            let mut job = crate::test_jobs::build_job(evaluation, project, id);
+            job.ready_at =
+                ready + chrono::Duration::microseconds(i64::from(load.queued) + i as i64);
+            enqueue(job).await;
+            expected.push(id);
+        }
+        measure_capacity_poll(
+            "sparse two-page",
+            scheduler,
+            &projects,
+            expected.len(),
+            &expected,
+        )
+        .await;
+    }
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+async fn measure_capacity_poll(
+    label: &str,
+    scheduler: &crate::Scheduler,
+    projects: &HashSet<ProjectId>,
+    expected_builds: usize,
+    expected_prefix: &[DerivationBuildId],
+) {
+    const DEADLINE: Duration = Duration::from_millis(250);
+    let mut prefix = Vec::new();
+    let expected_pages = expected_builds.div_ceil(MAX_BUILDS_PER_PAGE);
+    let complete = expected_pages <= CAPACITY_POLL_MAX_PAGES;
+    let expected = (
+        expected_pages.min(CAPACITY_POLL_MAX_PAGES),
+        expected_prefix.len(),
+        complete,
+    );
+    assert_eq!(
+        read_capacity_poll(scheduler, projects, |page| {
+            assert_eq!(page.omitted_builds, 0);
+            prefix.extend(page.builds.iter().map(|build| build.id));
+        })
+        .await,
+        expected,
+    );
+    assert_eq!(prefix, expected_prefix);
+
+    let samples = Samples::default();
+    let mut completed = 0;
+    let mut page_limited = 0;
+    let mut timed_out = 0;
+    for _ in 0..60 {
+        let started = Instant::now();
+        let result = samples
+            .time_from(
+                started,
+                tokio::time::timeout_at(
+                    (started + DEADLINE).into(),
+                    read_capacity_poll(scheduler, projects, |_| {}),
+                ),
+            )
+            .await;
+        let Some(observed) = result.ok().filter(|_| started.elapsed() <= DEADLINE) else {
+            timed_out += 1;
+            break;
+        };
+        assert_eq!(observed, expected);
+        if complete {
+            completed += 1;
+        } else {
+            page_limited += 1;
+        }
+    }
+    println!(
+        "{label} capacity poll ({CAPACITY_POLL_MAX_PAGES} pages, {} ms): {completed} complete, {page_limited} page-limited, {timed_out} timed out; {} pages, {} builds per attempt; {}",
+        DEADLINE.as_millis(),
+        expected.0,
+        expected.1,
+        describe(&samples.take())
+    );
+    assert_eq!(
+        timed_out, 0,
+        "the local capacity poll exceeded its time budget"
+    );
+}
+
+async fn read_capacity_poll(
+    scheduler: &crate::Scheduler,
+    projects: &HashSet<ProjectId>,
+    mut observe: impl FnMut(&BuildQueuePage),
+) -> (usize, usize, bool) {
+    let mut page = scheduler
+        .build_capacity_snapshot(projects.clone())
+        .await
+        .unwrap()
+        .queue;
+    let mut builds = 0;
+    for pages in 1..=CAPACITY_POLL_MAX_PAGES {
+        builds += page.builds.len();
+        observe(&page);
+        match page.next {
+            None => return (pages, builds, true),
+            Some(_) if pages == CAPACITY_POLL_MAX_PAGES => return (pages, builds, false),
+            Some(next) => {
+                page = scheduler
+                    .next_build_queue_page(projects, next)
+                    .await
+                    .unwrap()
+            }
+        }
+    }
+    unreachable!()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
